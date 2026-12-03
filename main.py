@@ -37,7 +37,7 @@ Path("data/cache").mkdir(parents=True, exist_ok=True)
 Path("data/archive").mkdir(parents=True, exist_ok=True)
 
 # Bust stale mobile CSS/JS after every code update without touching user data.
-_assets = ["style.css", "library-ui.js", "jobs-ui.js", "intensive.js", "player.js"]
+_assets = ["style.css", "library-ui.js", "jobs-ui.js", "normal-progress.js", "intensive.js", "player.js"]
 _asset_version = hashlib.sha256(b"".join((Path("frontend") / name).read_bytes() for name in _assets)).hexdigest()[:12]
 
 

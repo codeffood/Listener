@@ -93,14 +93,21 @@ def main():
                     page.get_by_label('关闭分句报表', exact=True).click()
                     page.get_by_role('button', name='⚡ 加入分句队列', exact=True).click()
                     page.wait_for_function("Alpine.$data(document.body).jobsNotice.includes('4 个已在队列')")
+                    running_row = dialog.locator('tr[data-job-id]').filter(has_text='first.wav')
+                    assert running_row.get_by_role('button', name='删除任务 first.wav', exact=True).is_disabled()
+                    page.once('dialog', lambda prompt: prompt.accept())
+                    dialog.get_by_role('button', name='删除任务 second.wav', exact=True).click()
+                    page.wait_for_function('Alpine.$data(document.body).jobsReport.active.length===3')
+                    assert queue.latest({'type': 'local', 'name': 'second.wav'}) is None
+                    assert (uploads / 'second.wav').exists()
                     # Close the client, release the server worker, and prove all
                     # later jobs still execute without a browser submitting them.
                     page.close()
                     release.set()
                     for _ in range(150):
-                        if queue.report()['counts']['done'] == 3 and queue.report()['counts']['error'] == 1: break
+                        if queue.report()['counts']['done'] == 2 and queue.report()['counts']['error'] == 1: break
                         time.sleep(0.02)
-                    assert calls == ['first.wav', 'second.wav', 'fail.wav', 'child.wav']
+                    assert calls == ['first.wav', 'fail.wav', 'child.wav']
                     page = browser.new_page(viewport={'width': 390, 'height': 844})
                     page.on('pageerror', lambda error: errors.append(str(error)))
                     page.goto(url)
@@ -111,10 +118,14 @@ def main():
                     assert dialog.get_by_text('Test failure details', exact=True).is_visible()
                     dialog.locator('button:visible').filter(has_text='重试').click()
                     for _ in range(100):
-                        if queue.report()['counts']['done'] == 4: break
+                        if queue.report()['counts']['done'] == 3: break
                         time.sleep(0.02)
                     dialog.get_by_role('button', name='刷新', exact=True).click()
-                    page.wait_for_function('Alpine.$data(document.body).jobsReport.counts.done===4')
+                    page.wait_for_function('Alpine.$data(document.body).jobsReport.counts.done===3')
+                    page.once('dialog', lambda prompt: prompt.accept())
+                    dialog.get_by_role('button', name='删除任务 child.wav', exact=True).click()
+                    page.wait_for_function('Alpine.$data(document.body).jobsReport.counts.done===2')
+                    assert (uploads / 'child.json').exists()
                     page.once('dialog', lambda prompt: prompt.accept())
                     dialog.get_by_role('button', name='清除已结束记录', exact=True).click()
                     page.wait_for_function('Alpine.$data(document.body).jobsReport.total===0')

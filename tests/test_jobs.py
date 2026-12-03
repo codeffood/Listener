@@ -120,6 +120,47 @@ class QueueTests(unittest.TestCase):
     def test_nas_identity_includes_backend_index(self):
         self.assertNotEqual(job_key({'type': 'nas', 'nas_idx': 0, 'path': '/x'}), job_key({'type': 'nas', 'nas_idx': 1, 'path': '/x'}))
 
+    def test_delete_waiting_job_never_runs_and_positions_recalculate(self):
+        result = self.queue.submit([{'type': 'local', 'name': 'a'}, {'type': 'local', 'name': 'b'}], start=False)
+        self.queue.delete(result['job_ids'][0])
+        self.assertIsNone(self.queue.get_active({'type': 'local', 'name': 'a'}))
+        report = self.queue.report()
+        self.assertEqual(report['total'], 1)
+        self.assertEqual(report['active'][0]['position'], 1)
+        self.assertEqual(report['active'][0]['name'], 'b')
+        self.queue.process_one()
+        self.assertEqual(self.calls, ['b'])
+        self.queue.delete(result['job_ids'][1])
+        self.assertEqual(self.queue.report()['total'], 0)
+        with self.assertRaises(LookupError):
+            self.queue.delete(result['job_ids'][1])
+
+    def test_delete_processing_is_rejected_atomically_without_losing_results(self):
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        def runner(item, options, progress):
+            started.set(); release.wait(5)
+            return 8
+        self.queue.runner = runner
+        result = self.queue.submit([{'type': 'local', 'name': 'a'}])
+        self.assertTrue(started.wait(3))
+        with self.assertRaises(ValueError):
+            self.queue.delete(result['job_ids'][0])
+        release.set()
+        for _ in range(100):
+            if self.queue.report()['counts']['done']: break
+            time.sleep(0.02)
+        self.assertEqual(self.queue.report()['jobs'][0]['sentence_count'], 8)
+
+    def test_delete_cancelled_and_failed_history(self):
+        result = self.queue.submit([{'type': 'local', 'name': 'cancel'}, {'type': 'local', 'name': 'fail'}], start=False)
+        self.queue.cancel(result['job_ids'][0])
+        self.queue.delete(result['job_ids'][0])
+        self.queue.runner = lambda *args: (_ for _ in ()).throw(ValueError('failure'))
+        self.queue.process_one()
+        self.queue.delete(result['job_ids'][1])
+        self.assertEqual(self.queue.report()['total'], 0)
+
 
 class JobsApiTests(unittest.TestCase):
     def setUp(self):
@@ -215,6 +256,27 @@ class JobsApiTests(unittest.TestCase):
         self.assertEqual(self.client.delete('/api/jobs/history').json()['deleted'], 1)
         self.assertEqual(self.queue.report()['counts']['queued'], 1)
         self.assertTrue((self.uploads / 'other.wav').exists())
+
+    def test_delete_api_only_removes_task_and_preserves_library_audio_cache(self):
+        result = self.client.post('/api/jobs/folder', json={'folder': ''}).json()
+        before = self.library.read_bytes()
+        cached = (self.uploads / 'cached.json').read_bytes()
+        identifier = result['job_ids'][0]
+        response = self.client.delete('/api/jobs/' + identifier)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.queue.report()['total'], 0)
+        self.assertEqual(self.library.read_bytes(), before)
+        self.assertEqual((self.uploads / 'cached.json').read_bytes(), cached)
+        self.assertTrue((self.uploads / 'other.wav').exists())
+        self.assertEqual(self.client.delete('/api/jobs/' + identifier).status_code, 404)
+
+    def test_delete_running_api_returns_conflict(self):
+        result = self.client.post('/api/jobs/folder', json={'folder': ''}).json()
+        identifier = result['job_ids'][0]
+        with self.queue._connect() as connection:
+            connection.execute("UPDATE jobs SET status='processing' WHERE id=?", (identifier,))
+        self.assertEqual(self.client.delete('/api/jobs/' + identifier).status_code, 409)
+        self.assertEqual(self.queue.report()['counts']['processing'], 1)
 
 
 if __name__ == '__main__':

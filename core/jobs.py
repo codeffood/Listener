@@ -183,6 +183,23 @@ class JobQueue:
                     raise ValueError('只能取消等待中的任务；正在转录的任务不能安全中断')
                 connection.execute("UPDATE jobs SET status='cancelled',stage='已取消',finished=? WHERE id=?", (now(), identifier))
 
+    def delete(self, identifier):
+        """Remove a waiting/history row atomically with worker claiming.
+
+        Never delete a processing row: the worker needs it to persist results.
+        This operates only on SQLite metadata, not audio or transcript files.
+        """
+        with self.lock:
+            if not self.path.exists():
+                raise LookupError('任务不存在')
+            with self._connect() as connection:
+                row = connection.execute('SELECT status FROM jobs WHERE id=?', (identifier,)).fetchone()
+                if not row:
+                    raise LookupError('任务不存在')
+                if row['status'] == 'processing':
+                    raise ValueError('正在处理的任务不能删除，请等待完成后再删除记录')
+                connection.execute('DELETE FROM jobs WHERE id=?', (identifier,))
+
     def retry(self, identifier):
         with self.lock:
             if not self.path.exists():

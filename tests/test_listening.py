@@ -30,7 +30,7 @@ class ListeningPlanTests(unittest.TestCase):
         response = self.client.get('/')
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers['cache-control'], 'no-cache')
-        for name in ('style.css', 'library-ui.js', 'intensive.js', 'player.js'):
+        for name in ('style.css', 'library-ui.js', 'normal-progress.js', 'intensive.js', 'player.js'):
             self.assertIn('/static/' + name + '?v=', response.text)
 
     def test_save_persists_only_the_plan(self):

@@ -81,10 +81,12 @@ function app() {
       this.loadViewState();
       this._audio = document.getElementById('audio-player');
       this.loadNormalSpeed();
+      this.initNormalProgress();
       this._clipAudio = document.createElement('audio');
       this._clipAudio.preload = 'auto';
       this._clipAudio.addEventListener('timeupdate', () => {
         if (this._clipActive) this.currentTime = this._clipStart + this._clipAudio.currentTime * this._clipSpeed;
+        if (this.playing) this.saveNormalPosition();
       });
       this._clipAudio.addEventListener('ended', () => {
         if (this._clipActive && this._clipReady && this._clipAudio.ended && this.playing) {
@@ -100,13 +102,16 @@ function app() {
         }
       });
       this._audio.addEventListener('timeupdate', () => {
-        if (!this._clipActive) this.currentTime = this._audio.currentTime;
+        if (!this._clipActive && !this._normalRestoring) this.currentTime = this._audio.currentTime;
+        if (this.playing) this.saveNormalPosition();
       });
       this._audio.addEventListener('loadedmetadata', () => {
         this.duration = this._audio.duration;
+        this.restoreNormalPosition();
       });
       this._audio.addEventListener('ended', () => {
         if (this._clipActive || !this.playing) return;
+        this.saveNormalPosition(true, true);
         this.playing = false;
         this._clearTrack();
         this._onTrackEnded();
@@ -289,6 +294,7 @@ function app() {
     },
 
     async openFile(filename, splitByPunctuation = false) {
+      this.prepareNormalFile();
       this.switchTab('player');
       this.currentFile = filename;
       this.segments = [];
@@ -300,12 +306,14 @@ function app() {
       this._clearClipCache();
       if (this.transcribePoll) { clearInterval(this.transcribePoll); this.transcribePoll = null; }
 
+      this.beginNormalFile();
       this._audio.src = `/api/files/audio/${encodeURIComponent(filename)}`;
       this._audio.load();
 
       // Only load existing cache — do NOT trigger transcription automatically
       const r = await fetch(`/api/files/transcribe/${encodeURIComponent(filename)}/status`);
       const data = await r.json();
+      if (this._currentNasIdx !== null || this.currentFile !== filename) return;
       if (data.status === 'done') {
         this.segments = data.segments;
         this.transcribeStatus = 'done';
@@ -319,6 +327,7 @@ function app() {
         // not_started or unknown
         this.transcribeStatus = '';
       }
+      this.highlightNormalPosition();
     },
 
     pollTranscribe(filename) {
@@ -328,6 +337,7 @@ function app() {
         if (data.status === 'done') {
           clearInterval(this.transcribePoll);
           this.segments = data.segments;
+          this.highlightNormalPosition();
           this.transcribeStatus = 'done';
           await this.loadLibrary();
         } else if (data.status === 'error') {
@@ -345,9 +355,7 @@ function app() {
       if (!confirm(`删除 ${filename}？`)) return;
       await fetch(`/api/files/delete/${encodeURIComponent(filename)}`, { method: 'DELETE' });
       if (this.currentFile === filename) {
-        this.currentFile = '';
-        this.segments = [];
-        this._stopAll();
+        this.closePlayer();
       }
       await this.loadLibrary();
     },
@@ -370,6 +378,7 @@ function app() {
 
     // ── NAS 直接播放（不下载到本地）────────────────────────
     async openNasFile(nasIdx, remotePath) {
+      this.prepareNormalFile();
       this.switchTab('player');
       const streamUrl = `/api/webdav/stream?nas_idx=${nasIdx}&path=${encodeURIComponent(remotePath)}`;
       const displayName = remotePath.split('/').pop();
@@ -384,6 +393,7 @@ function app() {
       this._clearClipCache();
       if (this.transcribePoll) { clearInterval(this.transcribePoll); this.transcribePoll = null; }
 
+      this.beginNormalFile();
       this._audio.src = streamUrl;
       this._audio.load();
 
@@ -403,6 +413,7 @@ function app() {
         body: JSON.stringify({ nas_idx: nasIdx, path: remotePath }),
       });
       const data = await r.json();
+      if (this._currentNasPath !== remotePath || Number(this._currentNasIdx) !== Number(nasIdx)) return;
       if (data.status === 'done') {
         this.segments = data.segments;
         this.transcribeStatus = 'done';
@@ -416,6 +427,7 @@ function app() {
       } else {
         this.transcribeStatus = '';
       }
+      this.highlightNormalPosition();
     },
 
     _pollNasTranscribe(nasIdx, remotePath) {
@@ -429,6 +441,7 @@ function app() {
         if (data.status === 'done') {
           clearInterval(this.transcribePoll);
           this.segments = data.segments;
+          this.highlightNormalPosition();
           this.transcribeStatus = 'done';
           await this.loadLibrary();
         } else if (data.status === 'error') {
@@ -945,6 +958,7 @@ function app() {
     },
 
     _pause() {
+      this.saveNormalPosition(true);
       this._seekToken++;
       this.playing = false;
       this._audio.volume = 1;
@@ -1194,5 +1208,6 @@ function app() {
   };
   Object.defineProperties(state, Object.getOwnPropertyDescriptors(libraryUI()));
   Object.defineProperties(state, Object.getOwnPropertyDescriptors(jobsUI()));
+  Object.defineProperties(state, Object.getOwnPropertyDescriptors(normalProgressUI()));
   return Object.defineProperties(state, Object.getOwnPropertyDescriptors(intensiveUI()));
 }

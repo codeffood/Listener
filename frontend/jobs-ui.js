@@ -129,5 +129,20 @@ function jobsUI() {
       } catch (error) { this.jobsError = error.message; }
       finally { this.jobsBusy = false; }
     },
+
+    async deleteJob(job) {
+      if (this.jobsBusy || job.status === 'processing') return;
+      const description = job.status === 'queued' ? '删除后该任务不再执行。' : '仅删除任务记录。';
+      if (!confirm(`从任务报表删除「${job.name}」？${description}音频、分句和文件库条目不受影响。`)) return;
+      this.jobsBusy = true;
+      this.jobsError = '';
+      try {
+        const response = await fetch(`/api/jobs/${job.id}`, { method: 'DELETE' });
+        if (!response.ok) throw new Error(await response.text());
+        this.jobsNotice = '任务已删除，音频和已有分句未删除。';
+        await this.loadJobs();
+      } catch (error) { this.jobsError = error.message; }
+      finally { this.jobsBusy = false; }
+    },
   };
 }

@@ -45,7 +45,7 @@
       <div x-show="currentFile">
         <div class="flex items-center justify-between mb-3">
           <span class="text-sm text-gray-400 truncate" x-text="currentFile"></span>
-          <button @click="currentFile=''; segments=[]; currentSegIdx=0; stopPlayback()"
+          <button @click="closePlayer()"
             class="text-xs text-gray-500 hover:text-red-400">✕ 关闭</button>
         </div>
 
@@ -836,7 +836,7 @@
                   <td><span :class="job.status==='error' ? 'text-red-400' : job.status==='done' ? 'text-green-400' : 'text-blue-300'" x-text="jobStatusLabel(job.status)"></span><p x-show="job.position" x-text="`等待第 ${job.position} 位`" class="text-gray-500 mt-1"></p></td>
                   <td><p x-text="job.stage"></p><p x-show="job.status==='done'" x-text="`${job.sentence_count} 句`" class="text-gray-500 mt-1"></p><details x-show="job.message"><summary class="text-red-400 cursor-pointer">错误详情</summary><p x-text="job.message" class="text-red-300 whitespace-pre-wrap max-w-sm mt-2"></p></details></td>
                   <td><p x-text="jobTime(job.submitted)"></p><p x-show="job.started" x-text="'开始：' + jobTime(job.started)" class="text-gray-500 mt-1"></p><p x-show="job.finished" x-text="'结束：' + jobTime(job.finished)" class="text-gray-500 mt-1"></p><p x-text="jobElapsed(job.elapsed)" class="text-gray-500 mt-1"></p></td>
-                  <td><button x-show="job.status==='queued'" @click="jobAction(job,'cancel')" :disabled="jobsBusy" class="text-gray-300 px-2 py-2">取消</button><button x-show="job.status==='error' || job.status==='cancelled'" @click="jobAction(job,'retry')" :disabled="jobsBusy" class="text-blue-300 px-2 py-2">重试</button></td>
+                  <td><button x-show="job.status==='queued'" @click="jobAction(job,'cancel')" :disabled="jobsBusy" class="text-gray-300 px-2 py-2">取消</button><button x-show="job.status==='error' || job.status==='cancelled'" @click="jobAction(job,'retry')" :disabled="jobsBusy" class="text-blue-300 px-2 py-2">重试</button><button @click="deleteJob(job)" :disabled="jobsBusy || job.status==='processing'" :title="job.status==='processing' ? '正在处理，完成后可删除' : '仅删除任务，不删除音频和分句'" :aria-label="'删除任务 ' + job.name" class="text-red-400 px-2 py-2 disabled:opacity-30">删除</button></td>
                 </tr>
               </template>
             </tbody>
@@ -986,6 +986,7 @@
   <audio id="audio-player" x-ref="audio"></audio>
   <script src="/static/library-ui.js"></script>
   <script src="/static/jobs-ui.js"></script>
+  <script src="/static/normal-progress.js"></script>
   <script src="/static/intensive.js"></script>
   <script src="/static/player.js"></script>
 </body>

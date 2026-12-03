@@ -158,3 +158,14 @@ def retry(identifier: str):
 @router.delete('/history')
 def clear_history():
     return {'deleted': queue.clear_finished()}
+
+
+@router.delete('/{identifier}')
+def delete_job(identifier: str):
+    try:
+        queue.delete(identifier)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc))
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
+    return {'status': 'deleted'}

@@ -116,6 +116,7 @@ function intensiveUI() {
       this._pause();
       this._beforeIntensiveRepeat = this.repeatMode;
       this.intensiveMode = true;
+      this._normalProgressReady = false;
       this.resetIntensiveSession();
       if (this.activeListeningRound.mode === 'cloze') this.prepareCloze();
       this.listeningNotice = '';
@@ -127,9 +128,9 @@ function intensiveUI() {
       this.repeatMode = this._beforeIntensiveRepeat;
       this.resetIntensiveSession();
       this._clearClipCache();
-      // Ordinary playback resumes at the selected sentence, not at stale file
-      // time (the original audio is paused while an independent clip plays).
-      if (this.currentSegment) this._audio.currentTime = this._segStart(this.currentSegment);
+      // Intensive practice does not replace the ordinary playback bookmark.
+      this.beginNormalFile();
+      this.restoreNormalPosition();
     },
 
     resetIntensiveSession() {

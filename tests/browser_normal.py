@@ -86,6 +86,21 @@ def main():
                     page.wait_for_function('Alpine.$data(document.body).copiedSegmentIdx===0')
                     assert page.evaluate('window.fallbackCalls') == 1
                     assert page.locator('textarea').count() == 0
+                    # Closing/reloading saves an exact ordinary position and
+                    # restores seek and sentence highlight without autoplay.
+                    page.evaluate('''() => {const s=Alpine.$data(document.body);s.hideText=false;s._audio.currentTime=4.3;}''')
+                    page.wait_for_function('!Alpine.$data(document.body)._audio.seeking')
+                    page.get_by_role('button', name='✕ 关闭', exact=True).click()
+                    page.get_by_role('button', name='文件', exact=True).click()
+                    page.locator('#library-scroll').get_by_role('button', name='▶ 播放', exact=True).click()
+                    page.wait_for_function('Alpine.$data(document.body)._normalProgressReady && !Alpine.$data(document.body)._audio.seeking && Math.abs(Alpine.$data(document.body)._audio.currentTime-4.3)<0.05')
+                    assert page.evaluate('Alpine.$data(document.body).currentSegIdx') == 1
+                    assert not page.evaluate('Alpine.$data(document.body).playing')
+                    page.reload()
+                    page.locator('#library-scroll').get_by_role('button', name='▶ 播放', exact=True).click()
+                    page.wait_for_function('Alpine.$data(document.body)._normalProgressReady && !Alpine.$data(document.body)._audio.seeking && Math.abs(Alpine.$data(document.body)._audio.currentTime-4.3)<0.05')
+                    assert not page.evaluate('Alpine.$data(document.body).playing')
+                    control = page.get_by_label('普通播放速度', exact=True)
                     page.evaluate('''() => {const s=Alpine.$data(document.body);s.hideText=false;s._audio.loop=true;s.togglePlay();}''')
                     page.wait_for_function('!Alpine.$data(document.body)._audio.paused')
                     control.select_option('1.5')
@@ -114,8 +129,44 @@ def main():
                     page.wait_for_timeout(150)
                     assert page.get_by_label('复制第 2 句文本', exact=True).is_visible()
                     assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+                    # NAS paths with identical basenames must not share bookmarks.
+                    def nas_audio(route):
+                        content = (uploads / 'normal.wav').read_bytes()
+                        requested = route.request.headers.get('range')
+                        if requested:
+                            start, end = requested.removeprefix('bytes=').split('-', 1)
+                            start = int(start or 0)
+                            end = min(int(end) if end else len(content) - 1, len(content) - 1)
+                            route.fulfill(status=206, body=content[start:end+1], content_type='audio/wav',
+                                headers={'Accept-Ranges': 'bytes', 'Content-Range': f'bytes {start}-{end}/{len(content)}'})
+                        else:
+                            route.fulfill(body=content, content_type='audio/wav', headers={'Accept-Ranges': 'bytes'})
+                    page.route('**/api/webdav/stream?*', nas_audio)
+                    page.route('**/api/webdav/nas/transcribe/status', lambda route: route.fulfill(json={'status': 'done', 'segments': segments}))
+                    page.route('**/api/library/nas', lambda route: route.fulfill(json={'status': 'added'}))
+                    page.evaluate("Alpine.$data(document.body).settings.nas_list=[{url:'http://test.invalid',username:'test',name:'Test'}]")
+                    page.evaluate("Alpine.$data(document.body).openNasFile(0,'/one/normal.wav')")
+                    page.wait_for_function("Alpine.$data(document.body)._normalProgressReady && !Alpine.$data(document.body)._audio.seeking")
+                    page.evaluate('Alpine.$data(document.body)._audio.currentTime=5.1')
+                    page.wait_for_function('!Alpine.$data(document.body)._audio.seeking && Math.abs(Alpine.$data(document.body)._audio.currentTime-5.1)<0.05')
+                    page.evaluate("Alpine.$data(document.body).openNasFile(0,'/two/normal.wav')")
+                    page.wait_for_function("Alpine.$data(document.body)._normalProgressReady && !Alpine.$data(document.body)._audio.seeking")
+                    assert page.evaluate('Alpine.$data(document.body)._audio.currentTime') < 0.1
+                    page.evaluate('Alpine.$data(document.body)._audio.currentTime=2.1')
+                    page.wait_for_function('!Alpine.$data(document.body)._audio.seeking && Math.abs(Alpine.$data(document.body)._audio.currentTime-2.1)<0.05')
+                    page.evaluate("Alpine.$data(document.body).openNasFile(0,'/one/normal.wav')")
+                    page.wait_for_function("Alpine.$data(document.body)._normalProgressReady && !Alpine.$data(document.body)._audio.seeking && Math.abs(Alpine.$data(document.body)._audio.currentTime-5.1)<0.05")
+                    page.evaluate("Alpine.$data(document.body).openFile('normal.wav')")
+                    page.wait_for_function('Alpine.$data(document.body)._normalProgressReady && !Alpine.$data(document.body)._audio.seeking')
+                    page.evaluate('''() => {const s=Alpine.$data(document.body);s.repeatMode=false;s._audio.currentTime=1.7;s.togglePlay();}''')
+                    page.wait_for_function('!Alpine.$data(document.body)._audio.paused && !Alpine.$data(document.body)._audio.seeking')
                     page.reload()
                     page.wait_for_function('window.Alpine && Alpine.$data(document.body).normalSpeed===0.75')
+                    position = page.evaluate("JSON.parse(localStorage.getItem('listener.normal-positions.v1'))[JSON.stringify(['local','normal.wav'])].time")
+                    assert position >= 1.7
+                    page.locator('#library-scroll').get_by_role('button', name='▶ 播放', exact=True).click()
+                    page.wait_for_function('time=>!Alpine.$data(document.body)._audio.seeking && Math.abs(Alpine.$data(document.body)._audio.currentTime-time)<0.05', arg=position)
+                    assert not page.evaluate('Alpine.$data(document.body).playing')
                     assert not errors, errors
                     print('REAL_BROWSER_NORMAL_SPEED_REPEAT_RENDER_COPY_CLIPBOARD_HTTP_FALLBACK_NO_ROW_PLAY_MOBILE_PERSIST_OK')
                 finally:

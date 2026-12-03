@@ -58,6 +58,7 @@ async function setup(storage = new Map()) {
   });
   vm.runInContext(readFileSync(join(__dirname, '..', 'frontend', 'library-ui.js'), 'utf8'), context);
   vm.runInContext(readFileSync(join(__dirname, '..', 'frontend', 'jobs-ui.js'), 'utf8'), context);
+  vm.runInContext(readFileSync(join(__dirname, '..', 'frontend', 'normal-progress.js'), 'utf8'), context);
   vm.runInContext(readFileSync(join(__dirname, '..', 'frontend', 'intensive.js'), 'utf8'), context);
   vm.runInContext(readFileSync(join(__dirname, '..', 'frontend', 'player.js'), 'utf8'), context);
   const player = context.app();
@@ -818,4 +819,143 @@ test('stale clipboard promise cannot show success after closing the file', async
   await pending;
   assert.equal(player.copiedSegmentIdx, -1);
   assert.equal(player.copyMessage, '');
+});
+
+function openFakeNormal(player, audio, name = 'example.mp3', duration = 100) {
+  player.currentFile = name;
+  player._currentNasIdx = null;
+  player.beginNormalFile();
+  audio.duration = duration;
+  audio.dispatch('loadedmetadata');
+}
+
+test('normal position persists on pause and restores exact time and highlight without autoplay', async () => {
+  const storage = new Map();
+  const first = await setup(storage);
+  first.player.repeatMode = false;
+  openFakeNormal(first.player, first.audio);
+  first.audio.currentTime = 3.5;
+  first.player.playing = true;
+  first.audio.dispatch('timeupdate');
+  first.player._pause();
+  const second = await setup(storage);
+  openFakeNormal(second.player, second.audio);
+  assert.equal(second.audio.currentTime, 3.5);
+  assert.equal(second.player.currentTime, 3.5);
+  assert.equal(second.player.currentSegIdx, 1);
+  assert.equal(second.player.playing, false);
+  assert.equal(second.audio.paused, true);
+});
+
+test('switching files saves old progress before replacing identity and metadata loading never overwrites bookmarks', async () => {
+  const storage = new Map();
+  const { player, audio } = await setup(storage);
+  openFakeNormal(player, audio, 'a.mp3');
+  audio.currentTime = 42;
+  player.prepareNormalFile();
+  player.currentFile = 'b.mp3';
+  player.beginNormalFile();
+  audio.currentTime = 0;
+  player._pause();
+  assert.equal(JSON.parse(storage.get('listener.normal-positions.v1'))[JSON.stringify(['local', 'a.mp3'])].time, 42);
+  assert.equal(JSON.parse(storage.get('listener.normal-positions.v1'))[JSON.stringify(['local', 'b.mp3'])], undefined);
+  audio.dispatch('loadedmetadata');
+  player.prepareNormalFile();
+  openFakeNormal(player, audio, 'a.mp3');
+  assert.equal(audio.currentTime, 42);
+});
+
+test('NAS and local same basename plus different NAS paths have independent positions', async () => {
+  const { player, audio } = await setup();
+  openFakeNormal(player, audio, 'same.mp3');
+  const localKey = player.normalFileKey();
+  player.prepareNormalFile();
+  player.settings.nas_list = [{ url: 'http://nas', username: 'user' }];
+  player._currentNasIdx = 0;
+  player._currentNasPath = '/one/same.mp3';
+  const nasKey = player.normalFileKey();
+  player._currentNasPath = '/two/same.mp3';
+  assert.notEqual(player.normalFileKey(), nasKey);
+  assert.notEqual(nasKey, localKey);
+});
+
+test('intensive practice cannot overwrite ordinary progress; exit restores ordinary bookmark', async () => {
+  const storage = new Map();
+  const { player, audio } = await setup(storage);
+  openFakeNormal(player, audio);
+  audio.currentTime = 3.4;
+  player.toggleIntensiveMode();
+  player.currentTime = 80;
+  player.saveNormalPosition(true);
+  player._pause();
+  player.exitIntensiveMode();
+  assert.equal(audio.currentTime, 3.4);
+  assert.equal(player.currentTime, 3.4);
+  assert.equal(player.currentSegIdx, 1);
+  assert.equal(JSON.parse(storage.get('listener.normal-positions.v1'))[player.normalFileKey()].time, 3.4);
+});
+
+test('finished file and substantially changed audio duration reset bookmark safely', async () => {
+  const storage = new Map();
+  const { player, audio } = await setup(storage);
+  openFakeNormal(player, audio);
+  audio.currentTime = 100;
+  player.saveNormalPosition(true, true);
+  player.beginNormalFile();
+  player.restoreNormalPosition();
+  assert.equal(audio.currentTime, 0);
+  audio.currentTime = 50;
+  player.saveNormalPosition(true);
+  player.beginNormalFile();
+  audio.duration = 20;
+  player.restoreNormalPosition();
+  assert.equal(audio.currentTime, 0);
+});
+
+test('repeat bookmark stores original audio time after tempo mapping and close saves before clearing identity', async () => {
+  const storage = new Map();
+  const { player, audio } = await setup(storage);
+  openFakeNormal(player, audio);
+  player._clipActive = true;
+  player._clipStart = 30;
+  player._clipSpeed = 0.8;
+  player._clipAudio.currentTime = 5;
+  player.playing = true;
+  player._clipAudio.dispatch('timeupdate');
+  player.closePlayer();
+  const saved = JSON.parse(storage.get('listener.normal-positions.v1'))[JSON.stringify(['local', 'example.mp3'])];
+  assert.equal(saved.time, 34);
+  assert.equal(player.currentFile, '');
+});
+
+test('delete task uses DELETE after confirmation and refuses active task in UI', async () => {
+  const { player, context } = await setup();
+  const requests = [];
+  context.confirm = () => true;
+  context.fetch = async (url, options) => {
+    requests.push({ url, options });
+    return { ok: true, json: async () => ({ jobs: [], active: [], counts: {}, total: 0 }) };
+  };
+  await player.deleteJob({ id: 'queued-id', name: 'one.wav', status: 'queued' });
+  assert.equal(requests[0].url, '/api/jobs/queued-id');
+  assert.equal(requests[0].options.method, 'DELETE');
+  assert.ok(player.jobsNotice.includes('未删除'));
+  const count = requests.length;
+  await player.deleteJob({ id: 'processing-id', name: 'running.wav', status: 'processing' });
+  assert.equal(requests.length, count);
+});
+
+test('normal bookmark handles corrupt or blocked storage without preventing playback', async () => {
+  const storage = new Map([['listener.normal-positions.v1', '{corrupt']]);
+  const { player, audio, context } = await setup(storage);
+  openFakeNormal(player, audio);
+  assert.equal(audio.currentTime, 0);
+  context.localStorage.getItem = () => { throw new Error('Storage blocked'); };
+  context.localStorage.setItem = () => { throw new Error('Storage blocked'); };
+  audio.currentTime = 5;
+  assert.doesNotThrow(() => player.saveNormalPosition(true));
+  player.playing = false;
+  player.repeatMode = false;
+  player.togglePlay();
+  assert.equal(player.playing, true);
 });
