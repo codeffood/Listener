@@ -1,0 +1,12 @@
+data
+data/**
+.git
+.env
+.env.*
+**/__pycache__
+**/*.pyc
+**/*.pyo
+*.tar
+*.tar.gz
+*.zip
+deployment/.env

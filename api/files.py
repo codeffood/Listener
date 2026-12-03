@@ -4,12 +4,13 @@ import traceback
 import logging
 import threading
 from pathlib import Path
-from fastapi import APIRouter, UploadFile, File, HTTPException, BackgroundTasks, Request
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, UploadFile, File, HTTPException, BackgroundTasks, Request, Query
+from fastapi.responses import StreamingResponse, Response
 import aiofiles
 
 from core.transcriber import transcribe
 from core.settings import load_settings
+from core.audio import sentence_clip
 
 router = APIRouter(prefix="/api/files", tags=["files"])
 logger = logging.getLogger(__name__)
@@ -89,6 +90,8 @@ async def upload_file(file: UploadFile = File(...)):
     dest = UPLOAD_DIR / safe_name
     if not dest.resolve().is_relative_to(UPLOAD_DIR.resolve()):
         raise HTTPException(400, "非法路径")
+    from api.jobs import ensure_idle
+    ensure_idle({'type': 'local', 'name': safe_name})
     async with aiofiles.open(dest, "wb") as f:
         content = await file.read()
         await f.write(content)
@@ -157,6 +160,8 @@ def serve_audio(filename: str, request: Request):
 
 @router.delete("/delete/{filename}")
 def delete_file(filename: str):
+    from api.jobs import ensure_idle
+    ensure_idle({'type': 'local', 'name': Path(filename).name})
     safe_name = Path(filename).name
     path = UPLOAD_DIR / safe_name
     if not path.resolve().is_relative_to(UPLOAD_DIR.resolve()) or not path.exists():
@@ -177,16 +182,41 @@ def delete_file(filename: str):
 from pydantic import BaseModel
 
 class TranscribeRequest(BaseModel):
-    split_by_punctuation: bool = False
+    split_by_punctuation: bool | None = None
+
+
+@router.get("/segment/{filename}/{segment_id}")
+def serve_segment(filename: str, segment_id: int, speed: float = Query(1.0, ge=0.5, le=2.0), high_quality: bool = False):
+    safe_name = Path(filename).name
+    path = UPLOAD_DIR / safe_name
+    if not path.exists():
+        path = _find_in_archive(safe_name)
+    if path is None or not path.exists():
+        raise HTTPException(404, "文件不存在")
+    segments = _load_cache_with_fallback(path, safe_name)
+    if segments is None:
+        raise HTTPException(404, "请先对文件分句")
+    try:
+        clip = sentence_clip(path, segments, segment_id, load_settings().get("seek_start_offset", 0.1), speed, high_quality)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return Response(clip, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
 
 @router.delete("/transcribe/{filename}/clear")
 def clear_transcribe_cache(filename: str):
+    from api.jobs import ensure_idle
+    ensure_idle({'type': 'local', 'name': Path(filename).name})
     safe_name = Path(filename).name
     path = UPLOAD_DIR / safe_name
-    cache = _cache_path(path)
-    for p in [cache, cache.with_suffix(".error")]:
-        p.unlink(missing_ok=True)
+    paths = [path]
+    archived = _find_in_archive(safe_name)
+    if archived:
+        paths.append(archived)
+    for audio_path in paths:
+        cache = _cache_path(audio_path)
+        for p in [cache, cache.with_suffix(".error")]:
+            p.unlink(missing_ok=True)
     return {"status": "cleared"}
 
 
@@ -205,9 +235,9 @@ def transcribe_file(filename: str, background_tasks: BackgroundTasks, req: Trans
     if cached is not None:
         return {"status": "cached", "segments": cached}
 
-    _active_transcriptions.add(str(path))
-    background_tasks.add_task(_do_transcribe, path, req.split_by_punctuation)
-    return {"status": "processing"}
+    from api.jobs import enqueue_one
+    result = enqueue_one({'type': 'local', 'name': safe_name}, req.split_by_punctuation)
+    return {"status": "processing", **result}
 
 
 @router.get("/transcribe/{filename}/status")
@@ -225,6 +255,13 @@ def transcribe_status(filename: str):
     cached = _load_cache_with_fallback(path, safe_name)
     if cached is not None:
         return {"status": "done", "segments": cached}
+    from api.jobs import queue
+    active = queue.get_active({'type': 'local', 'name': safe_name})
+    if active:
+        return {"status": "processing", "job_status": active['status'], "stage": active['stage'], "job_id": active['id']}
+    latest = queue.latest({'type': 'local', 'name': safe_name})
+    if latest and latest['status'] == 'error':
+        return {"status": "error", "message": latest['message']}
     if error_path.exists():
         with open(error_path, "r", encoding="utf-8") as f:
             return {"status": "error", "message": f.read()}
@@ -242,7 +279,7 @@ def cleanup_cache():
     # Collect all known audio file names (uploads + archive)
     audio_exts = {".mp3", ".wav", ".m4a", ".mp4", ".flac", ".ogg", ".aac", ".mkv", ".avi", ".mov", ".webm"}
     known = set()
-    for d in [UPLOAD_DIR] + (list(ARCHIVE_DIR.rglob("*")) if ARCHIVE_DIR.exists() else []):
+    for d in (list(UPLOAD_DIR.iterdir()) if UPLOAD_DIR.exists() else []) + (list(ARCHIVE_DIR.rglob("*")) if ARCHIVE_DIR.exists() else []):
         p = Path(d) if isinstance(d, str) else d
         if p.is_file() and p.suffix.lower() in audio_exts:
             known.add(p.stem)
@@ -268,31 +305,40 @@ def cleanup_cache():
     return {"deleted_orphan": deleted_orphan, "deleted_corrupt": deleted_corrupt}
 
 
-def _do_transcribe(audio_path: Path, split_by_punctuation: bool = False):
+def _do_transcribe(audio_path: Path, split_by_punctuation: bool | None = None,
+                   settings_override=None, progress=lambda stage: None, raise_errors=False):
     cache = _cache_path(audio_path)
     error_path = cache.with_suffix(".error")
     _transcribe_lock.acquire()
     try:
-        settings = load_settings()
+        progress('语音识别与完整句分割')
+        settings = settings_override or load_settings()
         segments = transcribe(
             str(audio_path),
             model_name=settings["whisper_model"],
             min_duration=settings["min_segment_duration"],
             max_duration=settings["max_segment_duration"],
             merge_threshold=settings["merge_threshold"],
-            split_by_punctuation=split_by_punctuation,
+            split_by_punctuation=settings.get("split_by_punctuation", False) if split_by_punctuation is None else split_by_punctuation,
             use_srt=settings.get("use_srt", False),
             end_padding=settings.get("end_padding", 0.15),
             vad_min_silence_ms=settings.get("vad_min_silence_ms", 300),
         )
-        cache.write_text(json.dumps(segments, ensure_ascii=False, indent=2), encoding="utf-8")
+        if not segments:
+            raise ValueError('没有识别到可分句的语音，请检查音频或更换模型')
+        progress('保存分句结果')
+        from core.storage import write_json
+        write_json(cache, segments)
         if error_path.exists():
             error_path.unlink()
+        return len(segments)
     except Exception:
         err = traceback.format_exc()
         logger.error(f"转录失败 {audio_path}:\n{err}")
         cache.parent.mkdir(parents=True, exist_ok=True)
         error_path.write_text(err, encoding="utf-8")
+        if raise_errors:
+            raise
     finally:
         _transcribe_lock.release()
         _active_transcriptions.discard(str(audio_path))

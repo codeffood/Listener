@@ -1,0 +1,16 @@
+# Update using the server's known-working dependencies and preloaded models.
+# No dependency/model downloads and no runtime data in the build context.
+ARG BASE_IMAGE=listener-listener:latest
+FROM ${BASE_IMAGE}
+WORKDIR /app
+# Remove any legacy data directory from the runtime filesystem. Real data is
+# mounted separately and is never supplied to this build.
+RUN rm -rf /app/data && mkdir -p /app/data/uploads /app/data/cache /app/data/archive
+COPY core /app/core
+COPY api /app/api
+COPY frontend /app/frontend
+COPY main.py requirements.txt README.md /app/
+COPY tests /app/tests
+ENV PYTHONDONTWRITEBYTECODE=1
+EXPOSE 19080
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "19080"]

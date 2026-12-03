@@ -11,26 +11,26 @@
 <body class="bg-gray-950 text-gray-100 min-h-screen" x-data="app()" x-init="init()">
 
   <!-- 顶部导航 -->
-  <header class="bg-gray-900 border-b border-gray-800 px-4 py-3 flex items-center justify-between">
+  <header class="bg-gray-900 border-b border-gray-800 px-4 py-3 flex items-center justify-between sticky top-0 z-30">
     <h1 class="text-lg font-bold tracking-wide">🎧 Listener</h1>
     <div class="flex gap-2">
-      <button @click="tab='files'"
+      <button @click="switchTab('files')"
         :class="tab==='files' ? 'bg-blue-600' : 'bg-gray-700'"
         class="px-3 py-1 rounded text-sm">文件</button>
-      <button @click="tab='player'"
+      <button @click="switchTab('player')"
         x-show="currentFile"
         :class="tab==='player' ? 'bg-blue-600' : 'bg-gray-700'"
         class="px-3 py-1 rounded text-sm">播放器</button>
-      <button @click="tab='webdav'"
+      <button @click="switchTab('webdav')"
         :class="tab==='webdav' ? 'bg-blue-600' : 'bg-gray-700'"
         class="px-3 py-1 rounded text-sm">NAS</button>
-      <button @click="tab='settings'"
+      <button @click="switchTab('settings')"
         :class="tab==='settings' ? 'bg-blue-600' : 'bg-gray-700'"
         class="px-3 py-1 rounded text-sm">设置</button>
     </div>
   </header>
 
-  <main class="max-w-3xl mx-auto px-4 py-6">
+  <main class="max-w-5xl mx-auto px-4 py-6">
 
     <!-- 播放器 Tab -->
     <div x-show="tab==='player'">
@@ -38,7 +38,7 @@
       <!-- 未选文件时 -->
       <div class="mb-4 text-center py-10" x-show="!currentFile">
         <p class="text-gray-400 text-sm">请到「文件」标签选择文件播放</p>
-        <button @click="tab='files'" class="mt-3 text-xs bg-blue-700 hover:bg-blue-600 px-4 py-2 rounded-full">前往文件库</button>
+        <button @click="switchTab('files')" class="mt-3 text-xs bg-blue-700 hover:bg-blue-600 px-4 py-2 rounded-full">前往文件库</button>
       </div>
 
       <!-- 播放器主界面 -->
@@ -58,6 +58,126 @@
           <p class="text-sm text-red-300 font-medium mb-1">分句失败</p>
           <pre class="text-xs text-red-400 overflow-auto max-h-32 whitespace-pre-wrap" x-text="transcribeError"></pre>
         </div>
+        <p x-show="playbackError" x-text="playbackError" class="mb-3 text-sm text-red-400"></p>
+        <p x-show="segments.length && segments[0].speech_start === undefined" class="mb-3 text-xs text-amber-400">
+          当前为旧版分句缓存，建议点击「重新分句」以启用完整句子和新边界校准。
+        </p>
+
+        <div class="flex items-center gap-2 mb-4">
+          <button @click="intensiveMode && exitIntensiveMode()" :class="!intensiveMode ? 'bg-blue-700 text-white' : 'bg-gray-800 text-gray-400'"
+            class="px-4 py-2 rounded-full text-sm">普通播放</button>
+          <button @click="!intensiveMode && toggleIntensiveMode()" :disabled="!segments.length"
+            :class="intensiveMode ? 'bg-orange-600 text-white' : 'bg-gray-800 text-gray-400'"
+            class="px-4 py-2 rounded-full text-sm disabled:opacity-40">🎧 精听</button>
+          <button x-show="intensiveMode" @click="openListeningPlan()" class="ml-auto text-sm text-orange-300 px-3 py-2 rounded bg-gray-800">播放计划</button>
+        </div>
+
+        <!-- 精听专用界面，不显示普通列表/全文，以免盲听时泄露答案。 -->
+        <section x-show="intensiveMode && segments.length" x-cloak class="intensive-panel">
+          <div class="flex flex-wrap items-center gap-3 mb-4">
+            <h2 class="text-lg font-semibold">精听</h2>
+            <div class="flex-1 text-sm text-gray-400">
+              <span x-text="`第 ${currentSegIdx+1} / ${segments.length} 句`"></span>
+              <span class="ml-2" x-text="`第 ${listeningRoundIdx+1} / ${listeningPlan.rounds.length} 轮 · 第 ${listeningRepeat} / ${activeListeningRound.repeats} 次`"></span>
+            </div>
+            <span class="text-xs rounded-full bg-gray-800 text-orange-300 px-3 py-1"
+              x-text="`${listeningModeName(activeListeningRound.mode)} ${activeListeningRound.speed.toFixed(1)}× · ${activeListeningRound.repeats} 次`"></span>
+          </div>
+          <div class="flex gap-1.5 mb-5" aria-label="学习轮次">
+            <template x-for="(round, idx) in listeningPlan.rounds" :key="idx">
+              <button @click="startListeningRound(idx)" :aria-label="'进入第 ' + (idx+1) + ' 轮 ' + listeningModeName(round.mode)"
+                :class="idx===listeningRoundIdx ? 'bg-orange-500' : (idx<listeningRoundIdx ? 'bg-orange-900' : 'bg-gray-700')"
+                class="h-2 flex-1 rounded-full"></button>
+            </template>
+          </div>
+
+          <div class="intensive-content">
+            <div x-show="activeListeningRound.mode==='blind' && !listeningReveal" class="text-center py-12">
+              <div class="text-4xl text-gray-500 mb-4" aria-hidden="true">🙈</div>
+              <h3 class="text-2xl font-semibold mb-3" x-text="playing ? '盲听中' : '盲听'"></h3>
+              <p class="text-gray-400">集中注意力，仔细听。先不要看原文。</p>
+            </div>
+            <div x-show="activeListeningRound.mode==='cloze' && !listeningReveal">
+              <div class="cloze-heading">
+                <span>挖空 · 点击横线填写</span>
+                <span x-text="`${clozeCompletedCount} / ${clozeBlanks.length} 个空已填写`"></span>
+              </div>
+              <div class="cloze-exercise-scroll" aria-label="完整句子填词练习">
+              <div class="cloze-sentence" role="group" aria-label="按原句顺序排列的单词与空格">
+                <template x-for="token in clozeTokens" :key="token.idx">
+                  <span class="cloze-unit" :class="token.blank ? 'cloze-gap-unit' : 'cloze-word-unit'" :data-word-idx="token.idx">
+                    <span class="cloze-punctuation" x-text="token.prefix"></span>
+                    <span x-show="!token.blank" class="cloze-visible-word" x-text="token.text"></span>
+                    <span x-show="token.blank" class="cloze-gap" :class="currentClozeIdx===token.idx ? 'cloze-current' : ''">
+                      <input x-show="token.blank && !clozeAnswersShown" :disabled="!token.blank" type="text" :value="token.answer" :data-cloze-idx="token.blank ? token.idx : null"
+                        @input="editCloze(token.idx, $event.target.value)" @focus="focusCloze(token.idx)" @keydown.enter.prevent="enterCloze(token.idx)" @keydown="spaceCloze($event, token.idx)"
+                        :aria-label="'填写第 ' + token.blankNumber + ' 个空'" :aria-invalid="token.result==='wrong'" :title="token.hinted ? '提示：' + token.text[0] + '…' : '第 ' + token.blankNumber + ' 个空'"
+                        :style="`width: ${clozeWordWidth(token)}ch`"
+                        :class="token.result==='correct' ? 'cloze-correct' : token.result==='wrong' ? 'cloze-wrong' : ''"
+                        class="cloze-input" autocomplete="off" autocapitalize="none" spellcheck="false" />
+                      <span x-show="token.blank && clozeAnswersShown" class="cloze-answer-text" :style="`width: ${clozeWordWidth(token)}ch`" x-text="token.text"></span>
+                    </span>
+                    <span class="cloze-punctuation" x-text="token.suffix"></span>
+                  </span>
+                </template>
+              </div>
+              </div>
+              <details class="cloze-tools">
+              <summary>填词工具 <span class="text-gray-500">· 提示 / 检查 / 查看答案</span></summary>
+              <div class="cloze-navigation">
+                <button @click="moveClozeFocus(-1)" :disabled="!clozeBlanks.length || currentClozeIdx===clozeBlanks[0]?.idx" class="cloze-nav-button">← 上一空</button>
+                <span x-text="currentClozeIdx>=0 ? '当前第 ' + (clozeTokens.find(t=>t.idx===currentClozeIdx)?.blankNumber || 1) + ' 空' : '没有可挖空的单词'"></span>
+                <button @click="moveClozeFocus(1)" :disabled="!clozeBlanks.length || currentClozeIdx===clozeBlanks[clozeBlanks.length-1]?.idx" class="cloze-nav-button">下一空 →</button>
+              </div>
+              <div class="flex flex-wrap gap-2 mt-4">
+                <button @click="replayClozeRound()" class="text-sm bg-gray-700 rounded px-4 py-2">↺ 重听本轮</button>
+                <button @click="checkCloze()" class="text-sm bg-orange-600 rounded px-4 py-2">检查答案</button>
+                <button @click="hintCloze()" class="text-sm bg-gray-700 rounded px-4 py-2">💡 提示</button>
+                <button @click="showClozeAnswers()" class="text-sm bg-gray-700 rounded px-4 py-2" x-text="clozeAnswersShown ? '收起答案' : '显示答案'"></button>
+                <button @click="clearClozeAnswers()" class="text-sm text-gray-400 rounded px-3 py-2">清空填写</button>
+              </div>
+              <p class="text-xs text-gray-500 mt-3">可边听边填：点击横线、输入和跳空不会暂停播放。填完单词按 Space、Tab 或 Enter 到下一空；最后一空 Enter 检查，Space 留在当前空。检查、提示和显示答案时暂停，重听保留填写。</p>
+              </details>
+              <p x-show="clozeFeedback" x-text="clozeFeedback" role="status" class="text-sm text-orange-300 mt-3"></p>
+            </div>
+            <div x-show="activeListeningRound.mode==='full' || listeningReveal" class="text-center">
+              <p class="text-xs text-orange-400 mb-4">原文</p>
+              <p class="text-xl leading-relaxed" x-text="currentSegment?.text || ''"></p>
+              <button x-show="listeningReveal" @click="revealListeningText()" class="text-xs text-gray-400 mt-4 px-3 py-2">收起答案</button>
+            </div>
+          </div>
+
+          <p x-show="listeningNotice" x-text="listeningNotice" class="text-xs text-gray-400 mb-2"></p>
+          <p x-show="listeningPlanError && !listeningPlanOpen" x-text="listeningPlanError" class="text-sm text-red-400 mb-2"></p>
+          <div class="min-h-8 mb-2 text-center text-sm text-orange-300" role="status">
+            <span x-show="listeningStatus==='gap'" x-text="playing ? '等待下一次播放…' : '等待已暂停，点击播放继续'"></span>
+            <span x-show="listeningStatus==='exercise'">本轮音频播放完成，请填写或点击「继续 / 跳过」。</span>
+            <span x-show="listeningStatus==='sentence-done'">本句学习完成，点击「下一句」继续。</span>
+            <span x-show="listeningStatus==='finished'">已完成最后一句！可以重听或选择其他文件。</span>
+          </div>
+          <div class="flex gap-2 justify-center mb-4">
+            <button @click="revealListeningText()" x-show="activeListeningRound.mode==='blind'" class="text-xs text-gray-400 bg-gray-800 rounded px-3 py-2"
+              x-text="listeningReveal ? '隐藏原文' : '临时看原文'"></button>
+            <button x-show="activeListeningRound.mode==='cloze'" @click="nextListeningRound()" class="text-sm bg-orange-900 text-orange-200 px-4 py-2 rounded">继续 / 跳过</button>
+          </div>
+          <!-- 真实片段进度，而不是装饰性伪波形 -->
+          <div class="flex items-center gap-3 mb-5">
+            <span x-text="formatTime(listeningClipTime)" class="text-xs text-gray-500 w-10"></span>
+            <input type="range" :max="listeningClipDuration" :value="listeningClipTime" min="0" step="0.05"
+              @input="seekListeningClip($event)" :disabled="!_clipReady || !!listeningStatus" aria-label="精听句内进度"
+              class="flex-1 min-w-0 accent-orange-500" />
+            <span x-text="formatTime(listeningClipDuration)" class="text-xs text-gray-500 w-10 text-right"></span>
+          </div>
+          <div class="intensive-controls">
+            <button @click="prevSegment()" :disabled="currentSegIdx===0" class="intensive-control" aria-label="精听上一句">⏮<span>上一句</span></button>
+            <button @click="previousListeningRound()" :disabled="listeningRoundIdx===0" class="intensive-control" aria-label="上一轮">‹<span>上一轮</span></button>
+            <button @click="togglePlay()" class="intensive-play" aria-label="精听播放或暂停" x-text="playing ? '⏸' : '▶'"></button>
+            <button @click="nextListeningRound()" class="intensive-control" aria-label="下一轮">›<span>下一轮</span></button>
+            <button @click="nextSegment()" :disabled="currentSegIdx>=segments.length-1" class="intensive-control" aria-label="精听下一句">⏭<span>下一句</span></button>
+          </div>
+        </section>
+
+        <div x-show="!intensiveMode">
 
         <!-- 当前句显示（有分句数据时） -->
         <div x-show="segments.length > 0" class="mb-3">
@@ -94,6 +214,22 @@
             <span x-text="playing ? '⏸' : '▶'"></span>
           </button>
         </div>
+
+        <div class="normal-speed-controls flex flex-wrap items-center justify-center gap-2 mb-4" aria-label="普通播放变速控制">
+          <span class="text-xs text-gray-400">播放速度</span>
+          <button @click="adjustNormalSpeed(-0.1)" :disabled="normalSpeed<=0.5" aria-label="普通播放减速"
+            class="w-9 h-9 bg-gray-800 rounded-full disabled:opacity-30">−</button>
+          <select :value="normalSpeed" @change="setNormalSpeed($event.target.value)" aria-label="普通播放速度"
+            class="bg-gray-800 border border-gray-700 rounded px-2 py-1.5 text-sm">
+            <template x-for="speed in Array.from({length:31}, (_, i) => Math.round((0.5+i*0.05)*100)/100)" :key="speed">
+              <option :value="speed" x-text="speed.toFixed(2).replace(/0$/, '') + '×'"></option>
+            </template>
+          </select>
+          <button @click="adjustNormalSpeed(0.1)" :disabled="normalSpeed>=2" aria-label="普通播放加速"
+            class="w-9 h-9 bg-gray-800 rounded-full disabled:opacity-30">＋</button>
+          <button @click="setNormalSpeed(1)" class="text-xs text-gray-400 bg-gray-800 rounded px-3 py-2">恢复 1.0×</button>
+        </div>
+        <p class="text-xs text-gray-500 text-center mb-4" x-show="repeatMode">复读变速保留音高；切换速度从本句开头重播，次数不重置。</p>
 
         <!-- 播放模式 -->
         <div class="flex items-center justify-center gap-1.5 mb-4">
@@ -197,19 +333,25 @@
                 :class="idx === currentSegIdx
                   ? 'bg-blue-600 text-white shadow-lg shadow-blue-900/40'
                   : 'bg-gray-800/60 text-gray-300 hover:bg-gray-700 hover:text-white'"
-                class="rounded-lg px-3 py-2.5 cursor-pointer flex gap-3 items-baseline transition-colors duration-150 group">
+                class="segment-row rounded-lg px-3 py-2.5 cursor-pointer flex gap-3 items-baseline transition-colors duration-150 group">
                 <span class="text-xs w-5 shrink-0 text-right font-mono"
                   :class="idx === currentSegIdx ? 'text-blue-200' : 'text-gray-600 group-hover:text-gray-400'"
                   x-text="idx+1"></span>
-                <p class="text-sm leading-relaxed flex-1" x-text="hideText ? '···' : seg.text"></p>
+                <p class="segment-text text-sm leading-relaxed flex-1 min-w-0" x-text="hideText ? '···' : seg.text"></p>
                 <span class="text-xs shrink-0 font-mono tabular-nums"
                   :class="idx === currentSegIdx ? 'text-blue-200' : 'text-gray-600 group-hover:text-gray-400'"
                   x-text="formatTime(seg.start)"></span>
+                <button @click.stop="copySegmentText(idx)" :disabled="!seg.text?.trim()"
+                  :aria-label="'复制第 ' + (idx+1) + ' 句文本'" title="复制本句原文"
+                  class="segment-copy shrink-0 text-xs bg-gray-700/70 hover:bg-gray-600 rounded px-2 py-2 disabled:opacity-30"
+                  x-text="copiedSegmentIdx===idx ? '✓ 已复制' : '复制'"></button>
               </div>
             </template>
           </div>
+          <p x-show="copyMessage" x-text="copyMessage" role="status" aria-live="polite" class="text-xs mt-2" :class="copyFailed ? 'text-red-400' : 'text-green-400'"></p>
         </div>
 
+        </div>
       </div>
     </div>
 
@@ -231,36 +373,86 @@
 
       <!-- 筛选 + 排序 + 全部分句 -->
       <div class="mb-3 flex flex-wrap gap-1.5 items-center justify-between">
-        <div class="flex gap-1.5">
+        <div class="flex flex-wrap gap-1.5">
           <!-- 筛选 -->
-          <button @click="libraryFilter='all'"
+          <button @click="libraryFilter='all'; resetLibraryPage()"
             :class="libraryFilter==='all' ? 'bg-blue-700 text-white' : 'bg-gray-700 hover:bg-gray-600 text-gray-300'"
             class="text-xs px-3 py-1.5 rounded-full transition-colors">全部</button>
-          <button @click="libraryFilter='transcribed'"
+          <button @click="libraryFilter='transcribed'; resetLibraryPage()"
             :class="libraryFilter==='transcribed' ? 'bg-blue-700 text-white' : 'bg-gray-700 hover:bg-gray-600 text-gray-300'"
             class="text-xs px-3 py-1.5 rounded-full transition-colors">已分句</button>
-          <button @click="libraryFilter='untranscribed'"
+          <button @click="libraryFilter='untranscribed'; resetLibraryPage()"
             :class="libraryFilter==='untranscribed' ? 'bg-blue-700 text-white' : 'bg-gray-700 hover:bg-gray-600 text-gray-300'"
             class="text-xs px-3 py-1.5 rounded-full transition-colors">未分句</button>
           <!-- 排序 -->
-          <button @click="libraryItems = [...libraryItems].sort((a,b) => a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1)"
+          <button @click="setLibrarySort('asc')" :class="librarySort==='asc' ? 'ring-1 ring-blue-400 text-blue-300' : ''"
             class="text-xs bg-gray-700 hover:bg-gray-600 text-gray-300 px-3 py-1.5 rounded-full transition-colors">A→Z</button>
-          <button @click="libraryItems = [...libraryItems].sort((a,b) => a.name.toLowerCase() > b.name.toLowerCase() ? -1 : 1)"
+          <button @click="setLibrarySort('desc')" :class="librarySort==='desc' ? 'ring-1 ring-blue-400 text-blue-300' : ''"
             class="text-xs bg-gray-700 hover:bg-gray-600 text-gray-300 px-3 py-1.5 rounded-full transition-colors">Z→A</button>
         </div>
-        <button @click="transcribeAll()"
-          x-show="libraryItems.some(f => !f.transcribed)"
+        <button @click="openJobsReport()"
           class="text-xs bg-gray-700 hover:bg-blue-700 px-3 py-1.5 rounded-full transition-colors flex items-center gap-1.5">
-          ⚡ 全部分句
+          📊 分句任务 <span x-show="jobsActiveCount" x-text="jobsActiveCount" class="text-blue-300"></span>
         </button>
       </div>
 
       <!-- 统一库列表 -->
-      <div class="space-y-1.5">
-        <template x-for="f in filteredLibraryItems" :key="f.type === 'nas' ? f.path : f.name">
+      <p x-show="libraryError" x-text="libraryError" role="alert" class="text-sm text-red-400 mb-2"></p>
+      <div class="flex flex-wrap gap-2 mb-3">
+        <input type="search" x-model="librarySearch" @input.debounce.250ms="resetLibraryPage()"
+          placeholder="搜索文件名、来源或文件夹" aria-label="搜索文件"
+          class="flex-1 min-w-40 bg-gray-800 border border-gray-700 rounded px-3 py-2 text-sm" />
+        <button @click="createLibraryFolder()" :disabled="libraryBusy" class="text-xs bg-gray-700 hover:bg-blue-700 px-3 py-2 rounded">＋ 新建文件夹</button>
+        <button @click="openMoveFiles()" :disabled="!selectedFiles.length || libraryBusy" class="text-xs bg-blue-700 disabled:opacity-40 px-3 py-2 rounded"
+          x-text="`移动所选 (${selectedFiles.length})`"></button>
+      </div>
+      <div class="library-layout">
+        <aside class="library-sidebar bg-gray-900 border border-gray-800 rounded-lg p-2" aria-label="文件夹树">
+          <div @dragover.prevent="dropTarget=''" @dragleave="dropTarget=null" @drop.prevent="dropLibraryItems($event, '')"
+            :class="dropTarget==='' ? 'ring-2 ring-blue-400' : ''" class="rounded">
+            <button @click="selectLibraryFolder('')" :class="libraryFolder==='' ? 'bg-blue-900 text-blue-200' : 'hover:bg-gray-800'"
+              class="w-full text-left rounded px-2 py-2 text-sm" title="计数包含未分组和已分组文件；此列表只显示未分组文件">📚 全部文件 <span x-text="libraryItems.length" class="text-xs text-gray-400"></span></button>
+            <p class="text-xs text-gray-500 px-2 pb-2" x-text="`其中 ${unfiledLibraryCount} 个待整理`"></p>
+          </div>
+          <template x-for="folder in folderTreeRows" :key="folder.path">
+            <div :data-folder-path="folder.path" draggable="true" @dragstart.stop="dragLibraryFolder($event, folder.path)"
+              @dragover.prevent.stop="dropTarget=folder.path" @dragleave.stop="dropTarget=null" @drop.prevent.stop="dropLibraryItems($event, folder.path)"
+              :style="`padding-left: ${folder.depth * 12}px`" :class="dropTarget===folder.path ? 'ring-2 ring-blue-400' : ''" class="rounded">
+              <div class="flex items-center rounded" :class="libraryFolder===folder.path ? 'bg-blue-900 text-blue-200' : 'hover:bg-gray-800'">
+                <button @click.stop="toggleFolder(folder.path)" :aria-expanded="expandedFolders.includes(folder.path)" :disabled="!folder.children"
+                  class="w-6 shrink-0 text-xs py-2 disabled:opacity-20" x-text="expandedFolders.includes(folder.path) ? '▼' : '▶'" :aria-label="'展开或折叠 ' + folder.path"></button>
+                <button @click="selectLibraryFolder(folder.path)" class="flex-1 min-w-0 text-left text-sm py-2 truncate" :title="folder.path">
+                  📁 <span x-text="folder.name"></span> <span class="text-xs text-gray-500" x-text="folder.count"></span>
+                </button>
+              </div>
+            </div>
+          </template>
+          <p class="text-xs text-gray-500 px-2 pt-3 leading-relaxed">从文件前的 ⋮⋮ 拖动到分类，文件会从「全部文件」移出；拖回可撤销分类。不移动原音频或分句。</p>
+        </aside>
+        <section class="min-w-0">
+          <div class="flex flex-wrap items-center gap-2 mb-2">
+            <span class="text-sm flex-1 truncate" x-text="libraryFolder || '全部文件'"></span>
+            <button x-show="libraryFolder" @click="renameLibraryFolder(libraryFolder)" :disabled="libraryBusy" class="text-xs text-blue-400">重命名</button>
+            <button x-show="libraryFolder" @click="deleteLibraryFolder(libraryFolder)" :disabled="libraryBusy" class="text-xs text-gray-400">删除分类</button>
+            <button @click="selectVisibleFiles()" class="text-xs text-gray-400">选择本页</button>
+          </div>
+          <div class="flex flex-wrap items-center gap-3 mb-3 rounded bg-gray-900 px-3 py-2 text-xs">
+            <span x-text="libraryFolder ? '当前分类批量分句' : '未分组文件批量分句'" class="text-gray-400"></span>
+            <label x-show="libraryFolder" class="flex items-center gap-1 text-gray-500"><input type="checkbox" x-model="batchIncludeChildren" class="accent-blue-500" /> 包含子文件夹</label>
+            <button @click="submitFolderTranscription()" :disabled="jobsBusy" class="ml-auto bg-blue-800 rounded px-3 py-2 disabled:opacity-40">⚡ 加入分句队列</button>
+          </div>
+          <p x-show="jobsError" x-text="jobsError" class="text-xs text-red-400 mb-2" role="alert"></p>
+          <p x-show="jobsNotice" x-text="jobsNotice" class="text-xs text-blue-300 mb-2" role="status"></p>
+          <div id="library-scroll" class="library-scroll space-y-1.5" @scroll.debounce.100ms="rememberListScroll('library', $event)">
+        <template x-for="f in pagedLibraryItems" :key="fileKey(f)">
           <div
-            class="bg-gray-800 hover:bg-gray-700 rounded-lg px-4 py-3 flex items-center gap-3 group transition-colors"
+            :data-file-key="fileKey(f)"
+            class="library-file bg-gray-800 hover:bg-gray-700 rounded-lg px-3 py-3 flex items-center gap-2 group transition-colors"
             :class="currentFile === f.name ? 'ring-1 ring-blue-500' : ''">
+            <label class="library-checkbox-hit" @click.stop @pointerdown.stop @dragstart.prevent.stop title="点击此区域选择文件">
+              <input type="checkbox" :checked="selectedFiles.includes(fileKey(f))" @change="toggleFileSelection(f)" :aria-label="'选择 ' + f.name" class="accent-blue-500" />
+            </label>
+            <span class="library-drag-handle" draggable="true" @dragstart.stop="dragLibraryFile($event, f)" title="从此处拖动文件到分类" aria-label="拖拽文件">⋮⋮</span>
             <!-- 分句状态图标 -->
             <div class="shrink-0 w-8 h-8 rounded-lg flex items-center justify-center text-sm font-bold"
               :class="f.transcribed ? 'bg-blue-900/50 text-blue-400' : 'bg-gray-700 text-gray-400'">
@@ -277,7 +469,7 @@
               <p class="text-xs text-gray-500" x-text="(f.size ? formatBytes(f.size) + ' · ' : '') + (f.transcribed ? '已分句' : '未分句')"></p>
             </div>
             <!-- 操作按钮 -->
-            <div class="flex gap-1.5 shrink-0">
+            <div class="library-file-actions flex flex-wrap gap-1.5 shrink-0">
               <template x-if="f.type === 'local'">
                 <span>
                   <span x-show="f.transcribed && !transcribingFiles[f.name]"
@@ -286,7 +478,7 @@
                     @click="startTranscribe(f.name)"
                     class="text-xs bg-gray-700 hover:bg-blue-700 px-2.5 py-1 rounded-full flex items-center gap-1 transition-colors">
                     <span x-show="transcribingFiles[f.name]" class="animate-spin inline-block w-3 h-3 border border-white border-t-transparent rounded-full"></span>
-                    <span x-text="transcribingFiles[f.name] ? '分句中...' : '分句'"></span>
+                    <span x-text="fileJobLabel('local', f.name)"></span>
                   </button>
                 </span>
               </template>
@@ -298,7 +490,7 @@
                     @click="startNasTranscribe(parseInt(f.nas_idx), f.path)"
                     class="text-xs bg-gray-700 hover:bg-blue-700 px-2.5 py-1 rounded-full flex items-center gap-1 transition-colors">
                     <span x-show="transcribingFiles[f.path]" class="animate-spin inline-block w-3 h-3 border border-white border-t-transparent rounded-full"></span>
-                    <span x-text="transcribingFiles[f.path] ? '分句中...' : '分句'"></span>
+                    <span x-text="fileJobLabel('nas', f.name, f.path, f.nas_idx)"></span>
                   </button>
                 </span>
               </template>
@@ -306,6 +498,7 @@
                 class="text-xs bg-blue-700 hover:bg-blue-600 px-2.5 py-1 rounded-full transition-colors">▶ 播放</button>
               <button @click="openArchiveModal(f)"
                 class="text-xs bg-gray-700 hover:bg-yellow-700 px-2.5 py-1 rounded-full transition-colors" title="归档">📦</button>
+              <button @click="openMoveFiles(f)" :disabled="libraryBusy" class="text-xs bg-gray-700 hover:bg-blue-700 px-2.5 py-1 rounded-full" title="移动到文件夹">📁</button>
               <button @click="f.type === 'local' ? deleteFile(f.name) : removeLibraryEntry(f)"
                 class="text-xs bg-gray-700 hover:bg-red-700 px-2.5 py-1 rounded-full transition-colors"
                 :title="f.type === 'local' ? '删除文件' : '从库中移除'">✕</button>
@@ -313,11 +506,24 @@
           </div>
         </template>
         <p x-show="libraryItems.length === 0" class="text-sm text-gray-500 text-center py-10">暂无文件 — 上传本地文件或从 NAS 播放</p>
+        <p x-show="libraryItems.length > 0 && visibleLibraryItems.length === 0" class="text-sm text-gray-500 text-center py-10">此文件夹暂无匹配文件，可拖入文件或调整搜索条件</p>
+          </div>
+          <div class="flex flex-wrap justify-between items-center gap-2 mt-2 text-xs text-gray-400">
+            <span x-text="`${visibleLibraryItems.length} 个文件 · 第 ${libraryPage} / ${libraryPageCount} 页`"></span>
+            <div class="flex gap-2 items-center">
+              <select x-model.number="libraryPageSize" @change="resetLibraryPage()" aria-label="每页文件数" class="bg-gray-800 rounded px-2 py-1">
+                <option :value="25">25 / 页</option><option :value="50">50 / 页</option><option :value="100">100 / 页</option>
+              </select>
+              <button @click="setLibraryPage(libraryPage-1)" :disabled="libraryPage<=1" class="bg-gray-700 rounded px-2 py-1 disabled:opacity-30">上一页</button>
+              <button @click="setLibraryPage(libraryPage+1)" :disabled="libraryPage>=libraryPageCount" class="bg-gray-700 rounded px-2 py-1 disabled:opacity-30">下一页</button>
+            </div>
+          </div>
+        </section>
       </div>
 
       <!-- 归档库 -->
       <div class="mt-6">
-        <button @click="showArchiveSection = !showArchiveSection; if(showArchiveSection) loadArchiveBrowse()"
+        <button @click="showArchiveSection = !showArchiveSection; saveViewState(); if(showArchiveSection) loadArchiveBrowse()"
           class="w-full flex items-center justify-between px-1 mb-2 text-xs font-medium text-gray-500 uppercase tracking-widest hover:text-gray-300 transition-colors">
           <span>📦 归档库</span>
           <span x-text="showArchiveSection ? '▲' : '▼'"></span>
@@ -332,10 +538,10 @@
             </button>
             <span class="text-xs text-gray-500 truncate flex-1"
               x-text="archivePath ? '/' + archivePath : '/'"></span>
-            <button @click="archiveSort='asc'; _applyArchiveSort()"
+            <button @click="archiveSort='asc'; _applyArchiveSort(); saveViewState()"
               :class="archiveSort==='asc' ? 'bg-blue-700 text-white' : 'bg-gray-700 hover:bg-gray-600'"
               class="text-xs px-2.5 py-1 rounded-full transition-colors">A→Z</button>
-            <button @click="archiveSort='desc'; _applyArchiveSort()"
+            <button @click="archiveSort='desc'; _applyArchiveSort(); saveViewState()"
               :class="archiveSort==='desc' ? 'bg-blue-700 text-white' : 'bg-gray-700 hover:bg-gray-600'"
               class="text-xs px-2.5 py-1 rounded-full transition-colors">Z→A</button>
           </div>
@@ -344,7 +550,7 @@
           <p x-show="archiveBrowseSubdirs.length === 0 && archiveBrowseFiles.length === 0"
             class="text-sm text-gray-600 text-center py-6">归档库为空</p>
 
-          <div class="space-y-1">
+          <div id="archive-scroll" class="archive-scroll space-y-1" @scroll.debounce.100ms="rememberListScroll('archive', $event)">
             <!-- 子文件夹 -->
             <template x-for="dir in archiveBrowseSubdirs" :key="dir">
               <div @click="archiveEnterDir(dir)"
@@ -356,7 +562,7 @@
             </template>
 
             <!-- 该层文件 -->
-            <template x-for="f in archiveBrowseFiles" :key="f.type === 'nas' ? f.path : f.name">
+            <template x-for="f in archiveBrowseFiles" :key="fileKey(f)">
               <div class="bg-gray-800/60 rounded-lg px-3 py-2.5 flex items-center gap-3 group transition-colors hover:bg-gray-700/60">
                 <div class="shrink-0 w-7 h-7 rounded flex items-center justify-center text-xs font-bold"
                   :class="f.transcribed ? 'bg-blue-900/50 text-blue-400' : 'bg-gray-700 text-gray-400'">
@@ -387,7 +593,7 @@
 
       <!-- 选择 NAS -->
       <div class="mb-3 flex gap-2">
-        <select x-model="wdSelectedNas" @change="wdItems=[]; wdPath='/'; wdPathStack=[]; wdError=''; wdSort='none'"
+        <select x-model="wdSelectedNas" @change="captureListScroll(); wdItems=[]; wdPath='/'; wdPathStack=[]; wdError=''; saveViewState()"
           class="w-36 bg-gray-800 border border-gray-700 rounded px-3 py-2 text-sm">
           <option value="">-- 选择 NAS --</option>
           <template x-for="(nas, i) in settings.nas_list" :key="i">
@@ -412,15 +618,15 @@
           ← 返回
         </button>
         <span class="text-xs text-gray-500 truncate flex-1" x-text="wdPath"></span>
-        <button @click="wdSort='asc'; _applyWdSort()"
+        <button @click="wdSort='asc'; _applyWdSort(); saveViewState()"
           :class="wdSort==='asc' ? 'bg-blue-700 text-white' : 'bg-gray-700 hover:bg-gray-600'"
           class="text-xs px-3 py-1.5 rounded-full transition-colors">A→Z</button>
-        <button @click="wdSort='desc'; _applyWdSort()"
+        <button @click="wdSort='desc'; _applyWdSort(); saveViewState()"
           :class="wdSort==='desc' ? 'bg-blue-700 text-white' : 'bg-gray-700 hover:bg-gray-600'"
           class="text-xs px-3 py-1.5 rounded-full transition-colors">Z→A</button>
       </div>
 
-      <div class="space-y-1">
+      <div id="webdav-scroll" class="library-scroll space-y-1" @scroll.debounce.100ms="rememberListScroll('webdav', $event)">
         <template x-for="item in wdItems" :key="item.path">
           <div @click="item.is_dir ? enterDir(item.path) : null"
             :class="item.is_dir ? 'cursor-pointer hover:bg-gray-700' : ''"
@@ -467,12 +673,12 @@
 
         <div class="grid grid-cols-2 gap-4">
           <div>
-            <label class="text-xs text-gray-400 block mb-1">最短句子时长（秒）— 太短的句子会被合并</label>
+            <label class="text-xs text-gray-400 block mb-1">短句参考时长（秒）— 优先合并完整短句，允许浮动</label>
             <input type="number" x-model.number="settings.min_segment_duration" min="1" max="30" step="0.5"
               class="w-full bg-gray-700 border border-gray-600 rounded px-3 py-1.5 text-sm" />
           </div>
           <div>
-            <label class="text-xs text-gray-400 block mb-1">最长句子时长（秒）— 超过会被拆开</label>
+            <label class="text-xs text-gray-400 block mb-1">目标分句时长（秒）— 尽量接近，完整长句允许超出</label>
             <input type="number" x-model.number="settings.max_segment_duration" min="3" max="60" step="0.5"
               class="w-full bg-gray-700 border border-gray-600 rounded px-3 py-1.5 text-sm" />
           </div>
@@ -492,26 +698,31 @@
               class="w-full bg-gray-700 border border-gray-600 rounded px-3 py-1.5 text-sm" />
           </div>
           <div>
-            <label class="text-xs text-gray-400 block mb-1">合并短句阈值（秒）— 短于最短时长多少秒时合并到下一句</label>
+            <label class="text-xs text-gray-400 block mb-1">合并停顿阈值（秒）— 两句停顿超过此值则不合并</label>
             <input type="number" x-model.number="settings.merge_threshold" min="0.5" max="10" step="0.5"
               class="w-full bg-gray-700 border border-gray-600 rounded px-3 py-1.5 text-sm" />
           </div>
           <div>
-            <label class="text-xs text-gray-400 block mb-1">句尾补白（秒）— 每句结束后多播多久防止尾音被截，听写练习可调到 0.25</label>
+            <label class="text-xs text-gray-400 block mb-1">句尾补白（秒）— 自动受相邻句边界限制，不跨入下一句</label>
             <input type="number" x-model.number="settings.end_padding" min="0" max="1" step="0.05"
               class="w-full bg-gray-700 border border-gray-600 rounded px-3 py-1.5 text-sm" />
           </div>
           <div>
-            <label class="text-xs text-gray-400 block mb-1">VAD 静音阈值（毫秒）— 停顿多久才算句子边界，越大句子越长越少</label>
+            <label class="text-xs text-gray-400 block mb-1">VAD 静音阈值（毫秒）— 转录时检测语音停顿，不作为硬分句边界</label>
             <input type="number" x-model.number="settings.vad_min_silence_ms" min="100" max="2000" step="50"
               class="w-full bg-gray-700 border border-gray-600 rounded px-3 py-1.5 text-sm" />
           </div>
           <div>
-            <label class="text-xs text-gray-400 block mb-1">句首提前量（秒）— 播每句时提前多久开始，补偿 Whisper 时间戳偏晚，默认 0.1</label>
+            <label class="text-xs text-gray-400 block mb-1">句首提前量（秒）— 补偿时间戳，自动限制在上一句语音之后</label>
             <input type="number" x-model.number="settings.seek_start_offset" min="0" max="0.5" step="0.05"
               class="w-full bg-gray-700 border border-gray-600 rounded px-3 py-1.5 text-sm" />
           </div>
         </div>
+
+        <p class="text-xs text-gray-400 leading-relaxed">
+          分句以完整句子为优先，时长是软目标，不会为凑时长切断半句话。修改分句时长、合并阈值、句尾补白、模型或 VAD 后需重新分句。
+          复读使用精确音频片段，首次播放 NAS 文件会缓存原音频；句首提前量保存后下次播放生效。
+        </p>
 
         <div>
           <label class="text-xs text-gray-400 block mb-1">Whisper 模型</label>
@@ -598,6 +809,133 @@
 
   </main>
 
+  <div x-show="jobsReportOpen" x-cloak class="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-3" @keydown.escape.window="jobsReportOpen=false">
+    <section class="jobs-dialog bg-gray-900 border border-gray-700 rounded-xl w-full max-w-4xl" role="dialog" aria-modal="true" aria-label="分句任务报表">
+      <header class="flex flex-wrap items-center gap-3 p-4 border-b border-gray-800">
+        <h2 class="font-semibold flex-1">分句任务报表</h2>
+        <button @click="loadJobs()" class="text-xs text-blue-300 px-3 py-2">刷新</button>
+        <button @click="jobsReportOpen=false" class="px-3 py-2" aria-label="关闭分句报表">✕</button>
+      </header>
+      <div class="p-4 overflow-y-auto">
+        <p class="text-xs text-gray-500 mb-3">服务器逐个排队处理，关闭页面仍继续。服务重启后等待任务恢复；已分句文件自动跳过。处理中显示阶段与耗时，不显示虚假的百分比。</p>
+        <div class="flex flex-wrap gap-2 mb-3">
+          <template x-for="status in ['all','queued','processing','done','error','cancelled']" :key="status">
+            <button @click="setJobsFilter(status)" :class="jobsFilter===status ? 'bg-blue-800' : 'bg-gray-800'" class="text-xs rounded px-3 py-2"
+              x-text="(status==='all' ? '全部' : jobStatusLabel(status)) + ' ' + (status==='all' ? Object.values(jobsReport.counts).reduce((a,b)=>a+b,0) : jobsReport.counts[status] || 0)"></button>
+          </template>
+        </div>
+        <p x-show="jobsNotice" x-text="jobsNotice" class="text-sm text-blue-300 mb-2"></p>
+        <p x-show="jobsError" x-text="jobsError" role="alert" class="text-sm text-red-400 mb-2"></p>
+        <div class="overflow-x-auto">
+          <table class="jobs-table w-full text-xs text-left">
+            <thead class="text-gray-500"><tr><th>文件 / 分类</th><th>状态 / 队列</th><th>阶段 / 结果</th><th>时间 / 耗时</th><th>操作</th></tr></thead>
+            <tbody>
+              <template x-for="job in jobsReport.jobs" :key="job.id">
+                <tr :data-job-id="job.id">
+                  <td><p x-text="job.name" class="font-medium"></p><p x-text="(job.type==='nas' ? job.nas_name || 'NAS' : '本地') + ' · ' + (job.library_folder || '未分组')" class="text-gray-500 mt-1"></p></td>
+                  <td><span :class="job.status==='error' ? 'text-red-400' : job.status==='done' ? 'text-green-400' : 'text-blue-300'" x-text="jobStatusLabel(job.status)"></span><p x-show="job.position" x-text="`等待第 ${job.position} 位`" class="text-gray-500 mt-1"></p></td>
+                  <td><p x-text="job.stage"></p><p x-show="job.status==='done'" x-text="`${job.sentence_count} 句`" class="text-gray-500 mt-1"></p><details x-show="job.message"><summary class="text-red-400 cursor-pointer">错误详情</summary><p x-text="job.message" class="text-red-300 whitespace-pre-wrap max-w-sm mt-2"></p></details></td>
+                  <td><p x-text="jobTime(job.submitted)"></p><p x-show="job.started" x-text="'开始：' + jobTime(job.started)" class="text-gray-500 mt-1"></p><p x-show="job.finished" x-text="'结束：' + jobTime(job.finished)" class="text-gray-500 mt-1"></p><p x-text="jobElapsed(job.elapsed)" class="text-gray-500 mt-1"></p></td>
+                  <td><button x-show="job.status==='queued'" @click="jobAction(job,'cancel')" :disabled="jobsBusy" class="text-gray-300 px-2 py-2">取消</button><button x-show="job.status==='error' || job.status==='cancelled'" @click="jobAction(job,'retry')" :disabled="jobsBusy" class="text-blue-300 px-2 py-2">重试</button></td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+        <p x-show="!jobsReport.jobs.length" class="text-center text-gray-500 py-6 text-sm">暂无任务记录</p>
+        <div class="flex flex-wrap items-center gap-2 mt-4 text-xs">
+          <button @click="clearJobHistory()" :disabled="jobsBusy" class="text-gray-500 px-2 py-2">清除已结束记录</button>
+          <span class="ml-auto text-gray-500" x-text="`${jobsPage} / ${jobsPageCount} 页`"></span>
+          <button @click="setJobsPage(jobsPage-1)" :disabled="jobsPage<=1" class="bg-gray-800 px-3 py-2 rounded disabled:opacity-30">上一页</button>
+          <button @click="setJobsPage(jobsPage+1)" :disabled="jobsPage>=jobsPageCount" class="bg-gray-800 px-3 py-2 rounded disabled:opacity-30">下一页</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div x-show="listeningPlanOpen" x-cloak class="fixed inset-0 z-50 bg-black/70 flex items-center justify-center px-3 py-4" @keydown.escape.window="!listeningPlanBusy && (listeningPlanOpen=false)">
+    <section class="listening-plan-dialog bg-gray-900 border border-gray-700 rounded-2xl w-full max-w-xl" role="dialog" aria-modal="true" aria-label="精听播放计划">
+      <header class="flex items-center gap-3 px-5 py-4 border-b border-gray-800">
+        <button @click="listeningPlanOpen=false" :disabled="listeningPlanBusy" class="text-gray-400 px-2 py-1" aria-label="关闭播放计划">←</button>
+        <h2 class="font-semibold flex-1 text-lg">播放计划</h2>
+        <button @click="saveListeningPlan()" :disabled="listeningPlanBusy" class="text-orange-300 rounded px-3 py-2 bg-gray-800 disabled:opacity-40"
+          x-text="listeningPlanBusy ? '保存中…' : '保存计划'"></button>
+      </header>
+      <div class="listening-plan-body p-5 space-y-4" :class="listeningPlanBusy ? 'pointer-events-none opacity-60' : ''">
+        <p class="text-sm text-gray-400">每个句子依次学习以下轮次；每轮可重复播放多次。挖空轮播放完等待作答，点击继续才进入下一轮。</p>
+        <p x-show="listeningPlanError" x-text="listeningPlanError" role="alert" class="text-sm text-red-400"></p>
+        <template x-for="(round, idx) in listeningDraft.rounds" :key="idx">
+          <article class="bg-gray-800 rounded-xl p-4 space-y-3">
+            <div class="flex items-center justify-between">
+              <h3 class="font-semibold" x-text="`第 ${idx+1} 轮`"></h3>
+              <button @click="removeListeningRound(idx)" :disabled="listeningDraft.rounds.length<=1" :aria-label="'删除第 ' + (idx+1) + ' 轮'" class="text-gray-400 disabled:opacity-20 px-3 py-1">✕</button>
+            </div>
+            <div class="grid grid-cols-3 gap-2">
+              <template x-for="mode in ['blind','cloze','full']" :key="mode">
+                <button @click="round.mode=mode" :class="round.mode===mode ? 'ring-1 ring-orange-400 bg-orange-900/30 text-orange-300' : 'bg-gray-700 text-gray-300'"
+                  class="rounded-lg py-3 text-sm" :aria-label="'第 ' + (idx+1) + ' 轮 ' + listeningModeName(mode)" x-text="listeningModeName(mode)"></button>
+              </template>
+            </div>
+            <div class="flex items-center gap-2">
+              <span class="text-sm text-gray-400 w-20">播放速度</span>
+              <button @click="adjustListeningRound(idx, 'speed', -0.1)" :disabled="round.speed<=0.5" :aria-label="'第 ' + (idx+1) + ' 轮减速'" class="plan-step">−</button>
+              <input type="number" x-model.number="round.speed" min="0.5" max="2" step="0.1" :aria-label="'第 ' + (idx+1) + ' 轮速度'" class="plan-number" />
+              <span class="text-xs text-gray-500">×</span>
+              <button @click="adjustListeningRound(idx, 'speed', 0.1)" :disabled="round.speed>=2" :aria-label="'第 ' + (idx+1) + ' 轮加速'" class="plan-step">＋</button>
+            </div>
+            <div class="flex items-center gap-2">
+              <span class="text-sm text-gray-400 w-20">播放次数</span>
+              <button @click="adjustListeningRound(idx, 'repeats', -1)" :disabled="round.repeats<=1" :aria-label="'第 ' + (idx+1) + ' 轮减少次数'" class="plan-step">−</button>
+              <input type="number" x-model.number="round.repeats" min="1" max="10" step="1" :aria-label="'第 ' + (idx+1) + ' 轮次数'" class="plan-number" />
+              <span class="text-xs text-gray-500">次</span>
+              <button @click="adjustListeningRound(idx, 'repeats', 1)" :disabled="round.repeats>=10" :aria-label="'第 ' + (idx+1) + ' 轮增加次数'" class="plan-step">＋</button>
+            </div>
+          </article>
+        </template>
+        <div class="flex gap-3">
+          <button @click="addListeningRound()" :disabled="listeningDraft.rounds.length>=10" class="flex-1 border border-dashed border-gray-600 rounded-full py-3 text-sm disabled:opacity-30">＋ 添加一轮</button>
+          <button @click="resetListeningDraft()" class="flex-1 bg-gray-800 rounded-full py-3 text-sm">↺ 恢复默认</button>
+        </div>
+        <div class="border-t border-gray-700 pt-4 space-y-4">
+          <h3 class="text-sm text-gray-400">通用设置</h3>
+          <div>
+            <p class="text-sm mb-2">本句全部轮次完成后</p>
+            <div class="grid grid-cols-2 gap-2">
+              <button @click="listeningDraft.auto_next=false" :class="!listeningDraft.auto_next ? 'ring-1 ring-orange-400 text-orange-300' : 'text-gray-400'" class="bg-gray-800 rounded py-3 text-sm">手动下一句</button>
+              <button @click="listeningDraft.auto_next=true" :class="listeningDraft.auto_next ? 'ring-1 ring-orange-400 text-orange-300' : 'text-gray-400'" class="bg-gray-800 rounded py-3 text-sm">自动下一句</button>
+            </div>
+          </div>
+          <div>
+            <label class="text-sm block mb-2" for="cloze-difficulty">挖空难度</label>
+            <select id="cloze-difficulty" x-model="listeningDraft.difficulty" class="bg-gray-800 rounded p-3 w-full text-sm">
+              <option value="easy">简单（约 20% 单词）</option><option value="medium">中等（约 40% 单词）</option><option value="hard">困难（约 65% 单词）</option>
+              <option value="all">全部挖空（100%，仅保留标点）</option>
+            </select>
+          </div>
+          <label class="flex items-center gap-3 text-sm">句间停顿（秒）
+            <input x-model.number="listeningDraft.sentence_pause" type="number" min="0" max="30" step="0.5" class="plan-number" aria-label="精听句间停顿" />
+          </label>
+          <p class="text-xs text-gray-500">轮内重复和轮次切换沿用设置页「重复间停顿」。计划保存在服务器，所有设备共享；普通复读参数不受影响。</p>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div x-show="showMoveModal" x-cloak class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 px-4" @keydown.escape.window="showMoveModal=false">
+    <div class="bg-gray-900 border border-gray-700 rounded-xl p-5 w-full max-w-sm" role="dialog" aria-label="移动文件到分类">
+      <h2 class="font-semibold mb-3" x-text="`移动 ${selectedFiles.length} 个文件到`"></h2>
+      <select x-model="moveTargetFolder" class="w-full bg-gray-800 border border-gray-700 rounded px-3 py-2 text-sm" aria-label="目标文件夹">
+        <option value="">全部文件（移出分类）</option>
+        <template x-for="folder in libraryFolders" :key="folder"><option :value="folder" x-text="folder"></option></template>
+      </select>
+      <p class="text-xs text-gray-500 my-3">只改变分类，音频、分句和归档结果不会被删除。</p>
+      <div class="flex gap-2">
+        <button @click="moveLibraryFiles(moveTargetFolder)" :disabled="libraryBusy" class="flex-1 bg-blue-700 rounded py-2 text-sm disabled:opacity-40">确认移动</button>
+        <button @click="showMoveModal=false" class="flex-1 bg-gray-700 rounded py-2 text-sm">取消</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 归档弹窗 -->
   <div x-show="showArchiveModal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 px-4"
     @keydown.escape.window="showArchiveModal=false">
@@ -646,6 +984,9 @@
   </div>
 
   <audio id="audio-player" x-ref="audio"></audio>
+  <script src="/static/library-ui.js"></script>
+  <script src="/static/jobs-ui.js"></script>
+  <script src="/static/intensive.js"></script>
   <script src="/static/player.js"></script>
 </body>
 </html>

@@ -1,9 +1,12 @@
 import json
 import shutil
+import hashlib
 from pathlib import Path
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from fastapi.responses import StreamingResponse
+from core.storage import LIBRARY_LOCK, write_json
+from core.nas_cache import legacy_cache
 
 router = APIRouter(prefix="/api/archive", tags=["archive"])
 
@@ -23,9 +26,32 @@ def _load_library() -> list:
 
 
 def _save_library(entries: list):
-    LIBRARY_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(LIBRARY_PATH, "w", encoding="utf-8") as f:
-        json.dump(entries, f, ensure_ascii=False, indent=2)
+    write_json(LIBRARY_PATH, entries)
+
+
+def _safe_folder(folder: str) -> Path:
+    destination = ARCHIVE_DIR / folder
+    if "\\" in folder or not destination.resolve().is_relative_to(ARCHIVE_DIR.resolve()):
+        raise HTTPException(400, "非法归档路径")
+    return destination
+
+
+def _safe_name(name: str) -> str:
+    if not name or Path(name).name != name or "\\" in name or name in (".", ".."):
+        raise HTTPException(400, "非法文件名")
+    return name
+
+
+def _move_without_overwrite(source: Path, target: Path):
+    if not source.is_file():
+        return
+    if target.exists():
+        if source.read_bytes() == target.read_bytes():
+            source.unlink()
+            return
+        raise HTTPException(409, "目标已存在不同内容，未覆盖，请先处理重复文件")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(source), target)
 
 
 def _nas_cache_path(nas_idx: int, remote_path: str) -> Path:
@@ -66,7 +92,7 @@ AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".mp4", ".flac", ".ogg", ".aac", ".mkv", "
 @router.get("/browse")
 def browse(path: str = ""):
     """List direct children of data/archive/<path>: subdirs + archived library entries."""
-    base = ARCHIVE_DIR / path if path else ARCHIVE_DIR
+    base = _safe_folder(path)
     base.mkdir(parents=True, exist_ok=True)
 
     # subdirectories at this level
@@ -116,7 +142,8 @@ def list_archived():
             if audio.exists():
                 ec["size"] = audio.stat().st_size
         else:
-            ec["transcribed"] = _nas_cache_path(e["nas_idx"], e["path"]).exists()
+            cache_name = e.get("archive_cache_name", "")
+            ec["transcribed"] = bool(cache_name and (_safe_folder(e.get("archive_folder", "")) / cache_name).is_file())
         result.append(ec)
     return result
 
@@ -132,16 +159,27 @@ class ArchiveRequest(BaseModel):
 
 @router.post("/archive")
 def archive_entry(req: ArchiveRequest):
+    from api.jobs import ensure_idle
+    ensure_idle({'type': 'local', 'name': req.name} if req.name else {'type': 'nas', 'nas_idx': req.nas_idx, 'path': req.path})
+    with LIBRARY_LOCK:
+        return _archive_entry(req)
+
+
+def _archive_entry(req: ArchiveRequest):
     folder = req.folder.strip()
     if not folder:
         raise HTTPException(400, "folder 不能为空")
 
-    dest_dir = ARCHIVE_DIR / folder
+    dest_dir = _safe_folder(folder)
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     entries = _load_library()
 
     if req.name:
+        _safe_name(req.name)
+        entry = next((e for e in entries if e["type"] == "local" and e["name"] == req.name), None)
+        if entry is None or entry.get("archived"):
+            raise HTTPException(404, "文件已被移除或归档，请刷新列表")
         # ── local file ──
         src_audio = UPLOAD_DIR / req.name
         src_cache = _local_cache_path(req.name)
@@ -151,9 +189,10 @@ def archive_entry(req: ArchiveRequest):
         dst_audio = dest_dir / req.name
         dst_cache = dest_dir / (Path(req.name).stem + ".json")
 
-        shutil.move(str(src_audio), dst_audio)
-        if src_cache.exists():
-            shutil.move(str(src_cache), dst_cache)
+        if dst_audio.exists() or dst_cache.exists():
+            raise HTTPException(409, "归档目录已有同名文件，未覆盖")
+        _move_without_overwrite(src_audio, dst_audio)
+        _move_without_overwrite(src_cache, dst_cache)
 
         for e in entries:
             if e["type"] == "local" and e["name"] == req.name:
@@ -162,17 +201,25 @@ def archive_entry(req: ArchiveRequest):
                 break
 
     elif req.path and req.nas_idx >= 0:
+        entry = next((e for e in entries if e["type"] == "nas" and e["path"] == req.path and e["nas_idx"] == req.nas_idx), None)
+        if entry is None or entry.get("archived"):
+            raise HTTPException(404, "文件已被移除或归档，请刷新列表")
         # ── NAS entry — move transcription cache only ──
         src_cache = _nas_cache_path(req.nas_idx, req.path)
-        if src_cache.exists():
-            dst_cache = dest_dir / src_cache.name
-            shutil.move(str(src_cache), dst_cache)
+        if not src_cache.is_file():
+            src_cache = legacy_cache(NAS_CACHE_DIR, LIBRARY_PATH, req.nas_idx, req.path) or src_cache
+        key = hashlib.sha256(f"{req.nas_idx}:{req.path}".encode()).hexdigest()[:16]
+        cache_name = f"{Path(req.path).stem}-{key}.json"
+        dst_cache = dest_dir / cache_name
+        if dst_cache.exists():
+            raise HTTPException(409, "归档缓存已存在，未覆盖")
+        _move_without_overwrite(src_cache, dst_cache)
 
         for e in entries:
-            if e["type"] == "nas" and e["path"] == req.path:
+            if e["type"] == "nas" and e["path"] == req.path and e["nas_idx"] == req.nas_idx:
                 e["archived"]            = True
                 e["archive_folder"]      = folder
-                e["archive_cache_name"]  = src_cache.name
+                e["archive_cache_name"]  = cache_name
                 break
     else:
         raise HTTPException(400, "需要提供 name（本地文件）或 path+nas_idx（NAS）")
@@ -191,12 +238,20 @@ class RestoreRequest(BaseModel):
 
 @router.post("/restore")
 def restore_entry(req: RestoreRequest):
+    with LIBRARY_LOCK:
+        return _restore_entry(req)
+
+
+def _restore_entry(req: RestoreRequest):
     entries = _load_library()
 
     if req.name:
+        _safe_name(req.name)
         entry = next((e for e in entries if e["type"] == "local" and e["name"] == req.name), None)
         if not entry:
             raise HTTPException(404, "库中找不到该条目")
+        if not entry.get("archived"):
+            return {"status": "restored"}
 
         folder    = entry.get("archive_folder", "")
         src_audio = _archived_audio_path(folder, req.name)
@@ -204,28 +259,31 @@ def restore_entry(req: RestoreRequest):
         dst_audio = UPLOAD_DIR / req.name
         dst_cache = _local_cache_path(req.name)
 
-        if src_audio.exists():
-            UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src_audio), dst_audio)
-        if src_cache.exists():
-            shutil.move(str(src_cache), dst_cache)
+        _safe_folder(folder)
+        # Check all conflicts before moving either the audio or its cache.
+        for source, target in ((src_audio, dst_audio), (src_cache, dst_cache)):
+            if source.is_file() and target.exists() and source.read_bytes() != target.read_bytes():
+                raise HTTPException(409, "恢复目标已有不同内容，未覆盖")
+        _move_without_overwrite(src_audio, dst_audio)
+        _move_without_overwrite(src_cache, dst_cache)
 
         entry.pop("archived", None)
         entry.pop("archive_folder", None)
 
     elif req.path and req.nas_idx >= 0:
-        entry = next((e for e in entries if e["type"] == "nas" and e["path"] == req.path), None)
+        entry = next((e for e in entries if e["type"] == "nas" and e["path"] == req.path
+                      and e["nas_idx"] == req.nas_idx), None)
         if not entry:
             raise HTTPException(404, "库中找不到该条目")
+        if not entry.get("archived"):
+            return {"status": "restored"}
 
         folder          = entry.get("archive_folder", "")
-        cache_name      = entry.get("archive_cache_name", "")
-        src_cache       = ARCHIVE_DIR / folder / cache_name
-        dst_cache       = NAS_CACHE_DIR / cache_name
-
-        if src_cache.exists():
-            NAS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src_cache), dst_cache)
+        cache_name = entry.get("archive_cache_name") or (Path(req.path).stem + ".json")
+        _safe_name(cache_name)
+        src_cache = _safe_folder(folder) / cache_name
+        dst_cache = _nas_cache_path(req.nas_idx, req.path)
+        _move_without_overwrite(src_cache, dst_cache)
 
         entry.pop("archived", None)
         entry.pop("archive_folder", None)

@@ -1,6 +1,7 @@
 services:
   listener:
-    build: /data/dev/Listener
+    image: ${LISTENER_IMAGE:-listener:local}
+    build: .
     container_name: listener
     restart: always
     ports:
@@ -8,10 +9,14 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      - /data/dev/Listener/data:/app/data
-      - /data/dev/Listener/core:/app/core
-      - /data/dev/Listener/api:/app/api
-      - /data/dev/Listener/frontend:/app/frontend
-      - /data/dev/Listener/main.py:/app/main.py
+      - type: bind
+        source: ${LISTENER_DATA_DIR:-../listener-data}
+        target: /app/data
     environment:
       - TZ=Asia/Shanghai
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:19080/', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 20s
+      retries: 3

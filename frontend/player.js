@@ -1,10 +1,8 @@
 function app() {
-  return {
+  const state = {
     tab: 'files',
     localFiles: [],
     libraryItems: [],
-    _transcribeQueue: [],
-    _transcribeRunning: false,
     currentFile: '',
     segments: [],
     currentSegIdx: 0,
@@ -13,6 +11,12 @@ function app() {
     repeatMode: false,
     autoScroll: true,
     repeatCount: 3,
+    normalSpeed: 1,
+    copiedSegmentIdx: -1,
+    copyMessage: '',
+    copyFailed: false,
+    _copyToken: 0,
+    _copyTimer: null,
     currentTime: 0,
     duration: 0,
     transcribeStatus: '',
@@ -42,6 +46,15 @@ function app() {
     _currentNasIdx: null,
     _currentNasPath: '',
     _audio: null,
+    _clipAudio: null,
+    _clipActive: false,
+    _clipReady: false,
+    _clipStart: 0,
+    _clipSpeed: 1,
+    _clipUrls: {},
+    _clipRequest: null,
+    _pendingSeek: null,
+    playbackError: '',
     _repeatTimer: null,
     _trackHandler: null,
     _seekToken: 0,
@@ -65,22 +78,48 @@ function app() {
     archiveSort: 'none',      // 'none' | 'asc' | 'desc'
 
     async init() {
+      this.loadViewState();
       this._audio = document.getElementById('audio-player');
+      this.loadNormalSpeed();
+      this._clipAudio = document.createElement('audio');
+      this._clipAudio.preload = 'auto';
+      this._clipAudio.addEventListener('timeupdate', () => {
+        if (this._clipActive) this.currentTime = this._clipStart + this._clipAudio.currentTime * this._clipSpeed;
+      });
+      this._clipAudio.addEventListener('ended', () => {
+        if (this._clipActive && this._clipReady && this._clipAudio.ended && this.playing) {
+          if (this.intensiveMode) this.onIntensiveEnded();
+          else this._scheduleRepeatNext();
+        }
+      });
+      this._clipAudio.addEventListener('error', () => {
+        if (this._clipActive && this._clipReady && this.playing) {
+          this._pause();
+          this._clipReady = false;
+          this.playbackError = '句子音频加载失败，请重试或重新分句。';
+        }
+      });
       this._audio.addEventListener('timeupdate', () => {
-        this.currentTime = this._audio.currentTime;
+        if (!this._clipActive) this.currentTime = this._audio.currentTime;
       });
       this._audio.addEventListener('loadedmetadata', () => {
         this.duration = this._audio.duration;
       });
       this._audio.addEventListener('ended', () => {
+        if (this._clipActive || !this.playing) return;
         this.playing = false;
         this._clearTrack();
         this._onTrackEnded();
       });
       await this.loadSettings();
+      await this.loadListeningPlan();
+      if (this.wdSelectedNas !== '' && !this.settings.nas_list?.[Number(this.wdSelectedNas)]) this.wdSelectedNas = '';
       await this.loadLibrary();
+      await this.loadLibraryFolders();
       await this.loadArchiveFolders();
       await this.loadArchiveBrowse();
+      this.restoreListScroll();
+      await this.initJobPolling();
 
       // System media controls (lock screen / notification bar)
       if ('mediaSession' in navigator) {
@@ -96,17 +135,21 @@ function app() {
       const r = await fetch('/api/settings');
       this.settings = await r.json();
       this.repeatCount = this.settings.repeat_count ?? 3;
+      this.splitByPunctuation = this.settings.split_by_punctuation ?? false;
       if (this.settings.nas_list?.length > 0 && this.wdSelectedNas === '') {
         this.wdSelectedNas = 0;
       }
     },
 
     async saveSettings() {
-      await fetch('/api/settings', {
+      const response = await fetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(this.settings),
       });
+      if (!response.ok) { alert('保存失败：' + await response.text()); return; }
+      this.settings = await response.json();
+      this.splitByPunctuation = this.settings.split_by_punctuation ?? false;
       this.settingsSaved = true;
       setTimeout(() => this.settingsSaved = false, 2000);
     },
@@ -118,6 +161,9 @@ function app() {
       this.libraryItems = all.filter(f => !f.archived);
       this.archiveItems  = all.filter(f =>  f.archived);
       this.localFiles = this.libraryItems.filter(f => f.type === 'local');
+      this.libraryPage = Math.min(this.libraryPage, this.libraryPageCount);
+      this.selectedFiles = this.selectedFiles.filter(key => this.libraryItems.some(f => this.fileKey(f) === key));
+      this.restoreListScroll();
     },
 
     async loadArchiveFolders() {
@@ -131,6 +177,7 @@ function app() {
       this.archiveBrowseSubdirs = data.subdirs;
       this.archiveBrowseFiles   = data.files;
       this._applyArchiveSort();
+      this.restoreListScroll();
     },
 
     _applyArchiveSort() {
@@ -145,14 +192,18 @@ function app() {
     },
 
     archiveEnterDir(name) {
+      this.captureListScroll();
       this.archivePathStack.push(this.archivePath);
       this.archivePath = this.archivePath ? this.archivePath + '/' + name : name;
+      this.saveViewState();
       this.loadArchiveBrowse();
     },
 
     archiveGoBack() {
+      this.captureListScroll();
       if (!this.archivePathStack.length) return;
       this.archivePath = this.archivePathStack.pop();
+      this.saveViewState();
       this.loadArchiveBrowse();
     },
 
@@ -226,118 +277,19 @@ function app() {
       await this.loadLibrary();
     },
 
-    _enqueueTranscribe(task) {
-      const key = task.type === 'local' ? task.filename : task.path;
-      if (this.transcribingFiles[key] || this._transcribeQueue.some(t => (t.filename || t.path) === key)) return;
-      this._transcribeQueue.push(task);
-      this.transcribingFiles = { ...this.transcribingFiles, [key]: true };
-      this._runQueue();
-    },
-
-    async _runQueue() {
-      if (this._transcribeRunning || this._transcribeQueue.length === 0) return;
-      this._transcribeRunning = true;
-      const task = this._transcribeQueue.shift();
-      try {
-        if (task.type === 'local') {
-          await this._doTranscribeLocal(task.filename);
-        } else {
-          await this._doTranscribeNas(task.nasIdx, task.path);
-        }
-      } finally {
-        this._transcribeRunning = false;
-        this._runQueue();
-      }
-    },
-
     async startTranscribe(filename) {
-      const item = this.libraryItems.find(f => f.name === filename);
-      if (item?.transcribed) {
-        await fetch(`/api/files/transcribe/${encodeURIComponent(filename)}/clear`, { method: 'DELETE' });
-      }
-      this._enqueueTranscribe({ type: 'local', filename });
-    },
-
-    async _doTranscribeLocal(filename) {
-      await fetch(`/api/files/transcribe/${encodeURIComponent(filename)}`, { method: 'POST' });
-      await new Promise(resolve => {
-        const poll = setInterval(async () => {
-          const r = await fetch(`/api/files/transcribe/${encodeURIComponent(filename)}/status`);
-          const data = await r.json();
-          if (data.status === 'done' || data.status === 'error' || data.status === 'not_started') {
-            clearInterval(poll);
-            this.transcribingFiles = { ...this.transcribingFiles, [filename]: false };
-            await this.loadLibrary();
-            resolve();
-          }
-        }, 2000);
-      });
+      await this.submitTranscription({ type: 'local', name: filename });
     },
 
     async startNasTranscribe(nasIdx, remotePath) {
-      if (!this.libraryItems.some(f => f.type === 'nas' && f.path === remotePath)) {
+      if (!this.libraryItems.some(f => f.type === 'nas' && f.path === remotePath && Number(f.nas_idx) === Number(nasIdx))) {
         await this.addNasToLibrary(nasIdx, remotePath);
       }
-      const item = this.libraryItems.find(f => f.type === 'nas' && f.path === remotePath);
-      if (item?.transcribed) {
-        await fetch('/api/webdav/nas/transcribe/clear', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ nas_idx: nasIdx, path: remotePath }),
-        });
-      }
-      this._enqueueTranscribe({ type: 'nas', nasIdx, path: remotePath });
-    },
-
-    async _doTranscribeNas(nasIdx, remotePath) {
-      try {
-        const resp = await fetch('/api/webdav/nas/transcribe', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ nas_idx: nasIdx, path: remotePath }),
-        });
-        if (!resp.ok) throw new Error(await resp.text());
-        const data = await resp.json();
-        if (data.status === 'cached' || data.status === 'done') {
-          this.transcribingFiles = { ...this.transcribingFiles, [remotePath]: false };
-          await this.loadLibrary();
-          return;
-        }
-        await new Promise(resolve => {
-          const poll = setInterval(async () => {
-            const r = await fetch('/api/webdav/nas/transcribe/status', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ nas_idx: nasIdx, path: remotePath }),
-            });
-            const d = await r.json();
-            if (d.status === 'done' || d.status === 'error' || d.status === 'not_started') {
-              clearInterval(poll);
-              this.transcribingFiles = { ...this.transcribingFiles, [remotePath]: false };
-              await this.loadLibrary();
-              resolve();
-            }
-          }, 2000);
-        });
-      } catch (e) {
-        this.transcribingFiles = { ...this.transcribingFiles, [remotePath]: false };
-        alert('分句失败: ' + e.message);
-      }
-    },
-
-    async transcribeAll() {
-      const pending = this.libraryItems.filter(f => !f.transcribed && !this.transcribingFiles[f.type === 'local' ? f.name : f.path]);
-      for (const f of pending) {
-        if (f.type === 'local') {
-          this._enqueueTranscribe({ type: 'local', filename: f.name });
-        } else {
-          this._enqueueTranscribe({ type: 'nas', nasIdx: f.nas_idx, path: f.path });
-        }
-      }
+      await this.submitTranscription({ type: 'nas', nas_idx: nasIdx, path: remotePath });
     },
 
     async openFile(filename, splitByPunctuation = false) {
-      this.tab = 'player';
+      this.switchTab('player');
       this.currentFile = filename;
       this.segments = [];
       this.currentSegIdx = 0;
@@ -345,6 +297,7 @@ function app() {
       this._currentNasIdx = null;
       this._currentNasPath = '';
       this._stopAll();
+      this._clearClipCache();
       if (this.transcribePoll) { clearInterval(this.transcribePoll); this.transcribePoll = null; }
 
       this._audio.src = `/api/files/audio/${encodeURIComponent(filename)}`;
@@ -405,7 +358,7 @@ function app() {
       await fetch('/api/library/entry', {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(item.type === 'nas' ? { path: item.path } : { name: item.name }),
+        body: JSON.stringify(item.type === 'nas' ? { path: item.path, nas_idx: item.nas_idx } : { name: item.name }),
       });
       await this.loadLibrary();
     },
@@ -417,7 +370,7 @@ function app() {
 
     // ── NAS 直接播放（不下载到本地）────────────────────────
     async openNasFile(nasIdx, remotePath) {
-      this.tab = 'player';
+      this.switchTab('player');
       const streamUrl = `/api/webdav/stream?nas_idx=${nasIdx}&path=${encodeURIComponent(remotePath)}`;
       const displayName = remotePath.split('/').pop();
 
@@ -428,6 +381,7 @@ function app() {
       this._currentNasIdx = nasIdx;
       this._currentNasPath = remotePath;
       this._stopAll();
+      this._clearClipCache();
       if (this.transcribePoll) { clearInterval(this.transcribePoll); this.transcribePoll = null; }
 
       this._audio.src = streamUrl;
@@ -487,22 +441,35 @@ function app() {
 
     async reTranscribe() {
       if (!this.currentFile) return;
+      if (this.transcribingFiles[this._currentNasIdx !== null ? this._currentNasPath : this.currentFile]) {
+        this.playbackError = '当前文件正在排队或分句，请等待完成或在任务报表中取消等待任务。';
+        return;
+      }
       this.segments = [];
       this.transcribeStatus = 'processing';
       this.transcribeError = '';
       this._stopAll();
+      this.currentSegIdx = 0;
+      this._clearClipCache();
+      if (this.transcribePoll) { clearInterval(this.transcribePoll); this.transcribePoll = null; }
 
       if (this._currentNasIdx !== null) {
-        await fetch('/api/webdav/nas/transcribe/clear', {
+        const cleared = await fetch('/api/webdav/nas/transcribe/clear', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ nas_idx: this._currentNasIdx, path: this._currentNasPath }),
         });
+        if (!cleared.ok) { this.transcribeStatus = 'error'; this.transcribeError = await cleared.text(); return; }
         const r = await fetch('/api/webdav/nas/transcribe', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ nas_idx: this._currentNasIdx, path: this._currentNasPath, split_by_punctuation: this.splitByPunctuation }),
         });
+        if (!r.ok) {
+          this.transcribeStatus = 'error';
+          this.transcribeError = await r.text();
+          return;
+        }
         const data = await r.json();
         if (data.status === 'done' || data.status === 'cached') {
           this.segments = data.segments;
@@ -511,36 +478,261 @@ function app() {
           this._pollNasTranscribe(this._currentNasIdx, this._currentNasPath);
         }
       } else {
-        await fetch(`/api/files/transcribe/${encodeURIComponent(this.currentFile)}/clear`, { method: 'DELETE' });
-        await this.openFile(this.currentFile, this.splitByPunctuation);
+        const cleared = await fetch(`/api/files/transcribe/${encodeURIComponent(this.currentFile)}/clear`, { method: 'DELETE' });
+        if (!cleared.ok) { this.transcribeStatus = 'error'; this.transcribeError = await cleared.text(); return; }
+        const r = await fetch(`/api/files/transcribe/${encodeURIComponent(this.currentFile)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ split_by_punctuation: this.splitByPunctuation }),
+        });
+        if (!r.ok) {
+          this.transcribeStatus = 'error';
+          this.transcribeError = await r.text();
+          return;
+        }
+        const data = await r.json();
+        if (data.status === 'cached' || data.status === 'done') {
+          this.segments = data.segments;
+          this.transcribeStatus = 'done';
+        } else {
+          this.pollTranscribe(this.currentFile);
+        }
       }
     },
 
     // ── 核心 seek ─────────────────────────────────────────
+    loadNormalSpeed() {
+      try {
+        const saved = localStorage.getItem('listener.normal-speed.v1');
+        const speed = saved === null ? 1 : Number(saved);
+        if (Number.isFinite(speed) && speed >= 0.5 && speed <= 2) this.normalSpeed = speed;
+      } catch { /* Keep default in restricted browsers. */ }
+      this._applyNormalSpeed();
+    },
+
+    _applyNormalSpeed() {
+      this._audio.defaultPlaybackRate = this.normalSpeed;
+      this._audio.playbackRate = this.normalSpeed;
+      this._audio.preservesPitch = true;
+      // Older Safari/Firefox expose a prefixed pitch-preservation property.
+      if ('webkitPreservesPitch' in this._audio) this._audio.webkitPreservesPitch = true;
+      if ('mozPreservesPitch' in this._audio) this._audio.mozPreservesPitch = true;
+    },
+
+    setNormalSpeed(value) {
+      const speed = Number(value);
+      if (!Number.isFinite(speed) || speed < 0.5 || speed > 2) return;
+      if (speed === this.normalSpeed) return;
+      this.normalSpeed = speed;
+      this._applyNormalSpeed();
+      try { localStorage.setItem('listener.normal-speed.v1', String(speed)); } catch { /* Session only. */ }
+      if (!this.intensiveMode && this.repeatMode && this._clipActive) {
+        // Render a fresh clip, not a second browser stretch. During the repeat
+        // gap preserve its timer; the next scheduled play uses the new speed.
+        this._clipReady = false;
+        if (this.playing && !this._repeatTimer) this._playClip(this.currentSegIdx);
+      }
+    },
+
+    adjustNormalSpeed(amount) {
+      this.setNormalSpeed(Math.round(Math.min(2, Math.max(0.5, this.normalSpeed + amount)) * 100) / 100);
+    },
+
+    async copySegmentText(idx) {
+      const text = this.segments[idx]?.text;
+      if (typeof text !== 'string' || !text.trim()) return;
+      const token = ++this._copyToken;
+      const file = this.currentFile;
+      this.copiedSegmentIdx = -1;
+      this.copyMessage = '';
+      this.copyFailed = false;
+      if (this._copyTimer) { clearTimeout(this._copyTimer); this._copyTimer = null; }
+      try {
+        if (navigator.clipboard?.writeText) {
+          try { await navigator.clipboard.writeText(text); }
+          catch { this._copyTextFallback(text); }
+        } else this._copyTextFallback(text);
+        if (token !== this._copyToken || file !== this.currentFile || this.segments[idx]?.text !== text) return;
+        this.copiedSegmentIdx = idx;
+        this.copyMessage = `第 ${idx + 1} 句已复制。`;
+      } catch {
+        if (token !== this._copyToken || file !== this.currentFile) return;
+        this.copyFailed = true;
+        this.copyMessage = '复制失败，请手动选择句子文字复制，或检查浏览器权限。';
+      }
+      this._copyTimer = setTimeout(() => {
+        if (token !== this._copyToken) return;
+        this.copiedSegmentIdx = -1;
+        this.copyMessage = '';
+        this._copyTimer = null;
+      }, 2500);
+    },
+
+    _copyTextFallback(text) {
+      // LAN HTTP has no navigator.clipboard. A temporary selectable textarea
+      // keeps legacy copying inside the user's click, with no server request.
+      const focused = document.activeElement;
+      const selection = typeof window !== 'undefined' ? window.getSelection?.() : null;
+      const ranges = [];
+      if (selection) for (let i = 0; i < selection.rangeCount; i++) ranges.push(selection.getRangeAt(i).cloneRange());
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.readOnly = true;
+      textarea.setAttribute('aria-label', '临时复制文本');
+      textarea.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;';
+      try {
+        document.body.appendChild(textarea);
+        textarea.focus({ preventScroll: true });
+        textarea.select();
+        textarea.setSelectionRange(0, text.length);
+        if (!document.execCommand('copy')) throw new Error('Clipboard unavailable');
+      } finally {
+        textarea.remove();
+        if (focused?.isConnected) focused.focus({ preventScroll: true });
+        if (selection) {
+          selection.removeAllRanges();
+          for (const range of ranges) selection.addRange(range);
+        }
+      }
+    },
+
     _seekAndPlay(targetTime, afterSeek) {
       const token = ++this._seekToken;
       this._clearTrack();
       if (this._repeatTimer) { clearTimeout(this._repeatTimer); this._repeatTimer = null; }
 
       this._audio.pause();
+      this._cancelPendingSeek();
 
       const onSeeked = () => {
-        this._audio.removeEventListener('seeked', onSeeked);
+        if (this._audio.seeking) return;
+        if (Math.abs(this._audio.currentTime - targetTime) > 0.02) return;
+        this._cancelPendingSeek();
         if (token !== this._seekToken) return;
         afterSeek();
       };
+      const seek = () => {
+        if (token !== this._seekToken) return;
+        if (Math.abs(this._audio.currentTime - targetTime) < 0.001 && !this._audio.seeking) {
+          onSeeked();
+        } else {
+          this._audio.currentTime = targetTime;
+        }
+      };
+      this._pendingSeek = { onSeeked, seek };
       this._audio.addEventListener('seeked', onSeeked);
-      this._audio.currentTime = targetTime;
+      if (this._audio.readyState >= 1) seek();
+      else this._audio.addEventListener('loadedmetadata', seek, { once: true });
+    },
+
+    _cancelPendingSeek() {
+      if (!this._pendingSeek) return;
+      this._audio.removeEventListener('seeked', this._pendingSeek.onSeeked);
+      this._audio.removeEventListener('loadedmetadata', this._pendingSeek.seek);
+      this._pendingSeek = null;
+    },
+
+    _clearClipCache() {
+      this._clipActive = false;
+      this._clipReady = false;
+      if (this._clipAudio) {
+        this._clipAudio.pause();
+        this._clipAudio.removeAttribute('src');
+        this._clipAudio.load();
+      }
+      for (const url of Object.values(this._clipUrls)) URL.revokeObjectURL(url);
+      this._clipUrls = {};
+      this.playbackError = '';
+    },
+
+    async _playClip(idx) {
+      const token = ++this._seekToken;
+      this._cancelPendingSeek();
+      this._audio.pause();
+      this._clipAudio.pause();
+      if (this._clipRequest) this._clipRequest.abort();
+      if (this._repeatTimer) { clearTimeout(this._repeatTimer); this._repeatTimer = null; }
+      this._clipActive = true;
+      this._clipReady = false;
+      this.playbackError = '';
+      this._clipStart = this._segStart(this.segments[idx]);
+      let endpoint = this._currentNasIdx !== null
+        ? `/api/webdav/nas/segment?nas_idx=${this._currentNasIdx}&path=${encodeURIComponent(this._currentNasPath)}&segment_id=${idx}`
+        : `/api/files/segment/${encodeURIComponent(this.currentFile)}/${idx}`;
+      const renderedSpeed = this.intensiveMode ? this.activeListeningRound.speed : this.normalSpeed;
+      endpoint += `${endpoint.includes('?') ? '&' : '?'}speed=${renderedSpeed}&high_quality=true`;
+      const key = endpoint + ':' + (this.settings.seek_start_offset ?? 0.1);
+      try {
+        let url = this._clipUrls[key];
+        if (!url) {
+          const controller = new AbortController();
+          this._clipRequest = controller;
+          const response = await fetch(endpoint, { signal: controller.signal });
+          if (!response.ok) throw new Error(await response.text());
+          const blob = await response.blob();
+          if (token !== this._seekToken) return;
+          url = URL.createObjectURL(blob);
+          this._clipUrls[key] = url;
+        }
+        if (token !== this._seekToken) return;
+        this._clipSpeed = renderedSpeed;
+        this._clipAudio.playbackRate = 1;
+        this._clipAudio.defaultPlaybackRate = this._clipAudio.playbackRate;
+        this._clipAudio.preservesPitch = true;
+        this._clipAudio.volume = this._audio.volume;
+        this._clipAudio.muted = this._audio.muted;
+        this._clipAudio.src = url;
+        this._clipAudio.load();
+        this._clipReady = true;
+        this.currentTime = this._clipStart;
+        await this._clipAudio.play();
+        if (token !== this._seekToken) return;
+        // Keep a small LRU-like cache so long recordings do not retain every clip.
+        const keys = Object.keys(this._clipUrls);
+        for (const old of keys.slice(0, Math.max(0, keys.length - 8))) {
+          if (old !== key) { URL.revokeObjectURL(this._clipUrls[old]); delete this._clipUrls[old]; }
+        }
+      } catch (error) {
+        if (token !== this._seekToken || error.name === 'AbortError') return;
+        this._pause();
+        this._clipReady = false;
+        this.playbackError = '句子播放失败：' + error.message;
+      }
+    },
+
+    _startAudio(audio) {
+      const token = this._seekToken;
+      const result = audio.play();
+      if (result) result.catch(error => {
+        if (token !== this._seekToken) return;
+        this._pause();
+        this.playbackError = '播放失败：' + error.message;
+      });
     },
 
     // ── 复读模式 ──────────────────────────────────────────
     toggleRepeatMode() {
+      if (this.intensiveMode) this.exitIntensiveMode();
+      const resumeAt = this.currentTime;
+      const wasPlaying = this.playing;
+      this._pause();
       this.repeatMode = !this.repeatMode;
-      if (this._repeatTimer) { clearTimeout(this._repeatTimer); this._repeatTimer = null; }
-      if (this.playing && this.segments.length > 0) {
-        this._clearTrack();
-        // If audio was paused mid-repeat-gap, resume it
-        if (this._audio.paused) this._audio.play();
+      if (this.repeatMode && this.segments.length && wasPlaying) {
+        this._playFromSeg(this.currentSegIdx, 1, this._segStart(this.currentSegment));
+      } else if (!this.repeatMode && this._clipActive) {
+        this._clipActive = false;
+        if (wasPlaying) {
+          this.playing = true;
+          this._seekAndPlay(resumeAt, () => {
+            this._startAudio(this._audio);
+            this._attachTracker();
+          });
+        } else {
+          this._audio.currentTime = resumeAt;
+        }
+      } else if (wasPlaying) {
+        this.playing = true;
+        this._startAudio(this._audio);
         this._attachTracker();
       }
     },
@@ -551,34 +743,53 @@ function app() {
     },
 
     togglePlay() {
+      if (this.intensiveMode) { this.toggleIntensivePlay(); return; }
       if (this.playing) {
         this._pause();
+      } else if (this.repeatMode && this.segments.length > 0) {
+        if (this._clipActive && this._clipReady && this._clipAudio.readyState >= 2 && !this._clipAudio.ended) {
+          this.playing = true;
+          this._startAudio(this._clipAudio);
+        } else {
+          this._playFromSeg(this.currentSegIdx, this._clipActive ? this.currentRepeat : 1, this._segStart(this.currentSegment));
+        }
       } else if (this.segments.length > 0) {
         // 直接从当前位置继续播，不 seek
         this.playing = true;
-        this._audio.play();
+        this._startAudio(this._audio);
         this._attachTracker();
       } else {
         this.playing = true;
-        this._audio.play();
+        this._startAudio(this._audio);
       }
     },
 
     _segStart(seg) {
+      if (!seg) return 0;
       const offset = this.settings.seek_start_offset ?? 0.1;
-      return Math.max(0, seg.start - offset);
+      const idx = this.segments.indexOf(seg);
+      const lower = seg.start_limit ?? (idx > 0 ? Math.min(this.segments[idx - 1].end, seg.start) : 0);
+      return Math.max(0, lower, seg.start - Math.max(0, offset));
     },
 
     _playFromSeg(idx, repeat, targetTime) {
+      if (!this.segments[idx]) return;
+      if (this.intensiveMode) { this.startIntensiveSentence(idx); return; }
       this._clearTrack();
       this.currentSegIdx = idx;
       this.currentRepeat = repeat;
       this.playing = true;
 
-      this._seekAndPlay(targetTime, () => {
-        this._audio.play();
-        this._attachTracker();
-      });
+      if (this.repeatMode) {
+        this._playClip(idx);
+      } else {
+        this._clipActive = false;
+        this._clipAudio.pause();
+        this._seekAndPlay(targetTime, () => {
+          this._startAudio(this._audio);
+          this._attachTracker();
+        });
+      }
 
       if (this.autoScroll) {
         this.$nextTick(() => {
@@ -590,6 +801,9 @@ function app() {
 
     _attachTracker() {
       this._clearTrack();
+      // Exact clips stop by reaching EOF, including in background tabs. Retain
+      // the existing rAF + timeupdate tracker for non-clip playback compatibility.
+      if (this._clipActive) return;
       const token = this._seekToken;
       if (this.repeatMode) {
         const seg = this.segments[this.currentSegIdx];
@@ -597,24 +811,43 @@ function app() {
 
         // rAF fires every ~16ms vs timeupdate's ~250ms — overshoot is imperceptible.
         // seg.end already carries 150ms tail padding from the server.
+        // timeupdate is the background fallback: rAF is suspended when the tab/window
+        // loses focus, but timeupdate fires regardless.
         const stopAt = seg.end;
         let rafId = null;
+        let stopped = false;
+        const audio = this._audio;
+
+        const doStop = () => {
+          if (stopped) return;
+          stopped = true;
+          this._clearTrack();
+          audio.pause();
+          this._scheduleRepeatNext(audio.currentTime);
+        };
+
+        const onTimeUpdate = () => {
+          if (token !== this._seekToken) return;
+          if (audio.currentTime >= stopAt) doStop();
+        };
 
         const tick = () => {
           if (token !== this._seekToken) { rafId = null; return; }
-          if (this._audio.currentTime >= stopAt) {
+          if (audio.currentTime >= stopAt) {
             rafId = null;
-            this._clearTrack();
-            this._audio.pause();
-            this._scheduleRepeatNext(this._audio.currentTime);
+            doStop();
           } else {
             rafId = requestAnimationFrame(tick);
           }
         };
 
+        audio.addEventListener('timeupdate', onTimeUpdate);
         rafId = requestAnimationFrame(tick);
         this._trackHandler = {
-          cancel() { if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null; } },
+          cancel() {
+            if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null; }
+            audio.removeEventListener('timeupdate', onTimeUpdate);
+          },
         };
       } else {
         this._trackHandler = () => this._trackNormal();
@@ -648,22 +881,26 @@ function app() {
     },
 
     _scheduleRepeatNext(stoppedAt) {
+      if (!this.playing || this._repeatTimer) return;
       const maxRepeat = parseInt(this.repeatCount) || 0;
       const infinite = maxRepeat === 0;
 
       if (infinite || this.currentRepeat < maxRepeat) {
         const seg = this.segments[this.currentSegIdx];
         this._repeatTimer = setTimeout(() => {
+          this._repeatTimer = null;
           this._playFromSeg(this.currentSegIdx, this.currentRepeat + 1, this._segStart(seg));
         }, this.settings.pause_between_repeats * 1000);
       } else {
         const nextIdx = this.currentSegIdx + 1;
         if (nextIdx < this.segments.length) {
           this._repeatTimer = setTimeout(() => {
+            this._repeatTimer = null;
             this._playFromSeg(nextIdx, 1, this._segStart(this.segments[nextIdx]));
           }, this.settings.pause_between_segments * 1000);
         } else {
           this._repeatTimer = setTimeout(() => {
+            this._repeatTimer = null;
             this.playing = false;
             this._onTrackEnded();
           }, this.settings.pause_between_segments * 1000);
@@ -674,11 +911,15 @@ function app() {
     _onTrackEnded() {
       if (this.playMode === 'single') return;
       if (this.playMode === 'single-loop') {
+        if (this.repeatMode && this.segments.length) {
+          this._playFromSeg(0, 1, this._segStart(this.segments[0]));
+          return;
+        }
         this._audio.currentTime = 0;
         this.currentSegIdx = 0;
         this.currentRepeat = 1;
         this.playing = true;
-        this._audio.play();
+        this._startAudio(this._audio);
         if (this.segments.length > 0) this._attachTracker();
         return;
       }
@@ -709,12 +950,20 @@ function app() {
       this._audio.volume = 1;
       this._audio.muted = false;
       this._audio.pause();
+      if (this._clipAudio) this._clipAudio.pause();
+      if (this._clipRequest) { this._clipRequest.abort(); this._clipRequest = null; }
+      this._cancelPendingSeek();
       this._clearTrack();
       if (this._repeatTimer) { clearTimeout(this._repeatTimer); this._repeatTimer = null; }
     },
 
     _stopAll() {
       this._pause();
+      this._copyToken++;
+      this.copiedSegmentIdx = -1;
+      this.copyMessage = '';
+      if (this._copyTimer) { clearTimeout(this._copyTimer); this._copyTimer = null; }
+      this.resetIntensiveSession();
       this.currentRepeat = 1;
       this._seekToken++;
     },
@@ -748,7 +997,7 @@ function app() {
         this._audio.currentTime = targetTime;
         if (!this.playing) {
           this.playing = true;
-          this._audio.play();
+          this._startAudio(this._audio);
         }
       }
     },
@@ -777,6 +1026,7 @@ function app() {
         const data = await r.json();
         this.wdItems = data.items;
         this._applyWdSort();
+        this.restoreListScroll();
       } catch { this.wdError = '网络错误'; }
     },
 
@@ -789,14 +1039,18 @@ function app() {
     },
 
     enterDir(path) {
+      this.captureListScroll();
       this.wdPathStack.push(this.wdPath);
       this.wdPath = path;
+      this.saveViewState();
       this.loadWebdav();
     },
 
     goBack() {
+      this.captureListScroll();
       if (!this.wdPathStack.length) return;
       this.wdPath = this.wdPathStack.pop();
+      this.saveViewState();
       this.loadWebdav();
     },
 
@@ -910,9 +1164,12 @@ function app() {
 
     // ── 工具函数 ──────────────────────────────────────────
     get filteredLibraryItems() {
-      if (this.libraryFilter === 'transcribed')   return this.libraryItems.filter(f => f.transcribed);
-      if (this.libraryFilter === 'untranscribed') return this.libraryItems.filter(f => !f.transcribed);
-      return this.libraryItems;
+      const query = this.librarySearch.trim().toLocaleLowerCase();
+      const items = this.libraryItems.filter(f => (this.libraryFilter === 'all'
+        || this.libraryFilter === 'transcribed' && f.transcribed
+        || this.libraryFilter === 'untranscribed' && !f.transcribed)
+        && (!query || [f.name, f.nas_name, f.library_folder].filter(Boolean).join(' ').toLocaleLowerCase().includes(query)));
+      return this.sortLibraryItems(items);
     },
 
     async cleanupCache() {
@@ -935,4 +1192,7 @@ function app() {
       return (bytes / 1024 / 1024).toFixed(1) + ' MB';
     },
   };
+  Object.defineProperties(state, Object.getOwnPropertyDescriptors(libraryUI()));
+  Object.defineProperties(state, Object.getOwnPropertyDescriptors(jobsUI()));
+  return Object.defineProperties(state, Object.getOwnPropertyDescriptors(intensiveUI()));
 }

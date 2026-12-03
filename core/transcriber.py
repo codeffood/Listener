@@ -1,11 +1,15 @@
 import os
 import re
+import math
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
 from pathlib import Path
 from faster_whisper import WhisperModel
 from typing import List, Dict, Optional
 import spacy
+from faster_whisper.audio import decode_audio
+
+from core.audio import refine_segment_edges
 
 _model_cache: Dict[str, WhisperModel] = {}
 _nlp = None
@@ -49,12 +53,17 @@ def transcribe(
         if srt_path and Path(srt_path).exists():
             entries = _parse_srt_entries(srt_path)
             if entries:
-                return _sentences_from_srt_entries(entries, min_duration, max_duration, end_padding)
+                audio = decode_audio(audio_path)
+                return _sentences_from_srt_entries(
+                    entries, min_duration, max_duration, end_padding,
+                    merge_threshold=merge_threshold, audio=audio,
+                )
 
     # Fall back to Whisper
     model = get_model(model_name)
+    audio = decode_audio(audio_path)
     segments, _ = model.transcribe(
-        audio_path,
+        audio,
         word_timestamps=True,
         language="en",
         beam_size=5,
@@ -73,8 +82,12 @@ def transcribe(
         return []
 
     if split_by_punctuation:
-        return _sentences_from_punctuation(words, min_duration, max_duration, end_padding)
-    return _sentences_from_words(words, min_duration, max_duration, end_padding)
+        return _sentences_from_punctuation(
+            words, min_duration, max_duration, end_padding, merge_threshold, audio,
+        )
+    return _sentences_from_words(
+        words, min_duration, max_duration, end_padding, merge_threshold, audio,
+    )
 
 
 def _sentences_from_punctuation(
@@ -82,18 +95,19 @@ def _sentences_from_punctuation(
     min_dur: float,
     max_dur: float,
     end_padding: float = 0.15,
+    merge_threshold: float = 2.0,
+    audio=None,
 ) -> List[Dict]:
-    """Split at sentence-ending punctuation (.?!), then merge/split by duration."""
-    SENT_END = set(".?!。？！…")
+    """Split at complete sentences; never force a split inside a sentence."""
     raw = []
     current_words = []
     for w in words:
         current_words.append(w)
-        if w["word"].rstrip().endswith(tuple(SENT_END)):
+        if _ends_sentence(w["word"]):
             raw.append({
                 "start": current_words[0]["start"],
                 "end": current_words[-1]["end"],
-                "text": "".join(cw["word"] for cw in current_words).strip(),
+                "text": _word_text(current_words),
                 "words": list(current_words),
             })
             current_words = []
@@ -101,10 +115,18 @@ def _sentences_from_punctuation(
         raw.append({
             "start": current_words[0]["start"],
             "end": current_words[-1]["end"],
-            "text": "".join(cw["word"] for cw in current_words).strip(),
+            "text": _word_text(current_words),
             "words": list(current_words),
         })
-    return _merge_and_split(raw, min_dur, max_dur, end_padding)
+    return _merge_and_split(raw, min_dur, max_dur, end_padding, merge_threshold, audio)
+
+
+def _ends_sentence(text: str) -> bool:
+    return bool(re.search(r'[.?!。？！…][\s\"\'”’»)\]]*$', text.strip()))
+
+
+def _word_text(words: List[Dict]) -> str:
+    return " ".join(w["word"].strip() for w in words).strip()
 
 
 def _srt_time(ts: str) -> float:
@@ -115,7 +137,7 @@ def _srt_time(ts: str) -> float:
 
 
 def _parse_srt_entries(srt_path: str) -> List[Dict]:
-    """Parse SRT into [{start, end, text}] entries, handling mid-word line breaks."""
+    """Parse SRT cues, preserving spaces at normal subtitle line breaks."""
     text = Path(srt_path).read_text(encoding="utf-8-sig")
     blocks = re.split(r"\n\s*\n", text.strip())
     entries = []
@@ -137,12 +159,11 @@ def _parse_srt_entries(srt_path: str) -> List[Dict]:
         except Exception:
             continue
 
-        # Join lines — if previous line ends mid-word (letter, no punct),
-        # concatenate directly to fix BBC-style line breaks like "f\nrom"
+        # Normal subtitle line wrapping separates words, not parts of words.
         raw = text_lines[0]
         for line in text_lines[1:]:
-            if raw and raw[-1].isalpha() and line and line[0].isalpha():
-                raw += line
+            if raw.endswith("-") and line and line[0].isalpha():
+                raw = raw[:-1] + line
             else:
                 raw += " " + line
         raw = re.sub(r"<[^>]+>", "", raw).strip()
@@ -156,6 +177,8 @@ def _sentences_from_srt_entries(
     min_dur: float,
     max_dur: float,
     end_padding: float = 0.15,
+    merge_threshold: float = 2.0,
+    audio=None,
 ) -> List[Dict]:
     """
     Use SRT cue times directly (no interpolation) + spaCy for sentence boundaries.
@@ -175,18 +198,26 @@ def _sentences_from_srt_entries(
     doc = nlp(full_text)
 
     raw_sentences = []
+    last_entry = -1
     for sent in doc.sents:
         sc, ec = sent.start_char, sent.end_char
         overlapping = [ei for (es, ee, ei) in entry_ranges if ee > sc and es < ec]
         if not overlapping:
             continue
-        raw_sentences.append({
-            "start": entries[overlapping[0]]["start"],
-            "end":   entries[overlapping[-1]]["end"],
-            "text":  sent.text.strip(),
-        })
+        # A cue has no word timestamps. If two sentences share it, keep them
+        # together rather than inventing a timing ratio or replaying the cue twice.
+        if raw_sentences and (overlapping[0] <= last_entry or not _ends_sentence(raw_sentences[-1]["text"])):
+            raw_sentences[-1]["end"] = entries[overlapping[-1]]["end"]
+            raw_sentences[-1]["text"] += " " + sent.text.strip()
+        else:
+            raw_sentences.append({
+                "start": entries[overlapping[0]]["start"],
+                "end": entries[overlapping[-1]]["end"],
+                "text": sent.text.strip(),
+            })
+        last_entry = overlapping[-1]
 
-    return _merge_and_split(raw_sentences, min_dur, max_dur, end_padding)
+    return _merge_and_split(raw_sentences, min_dur, max_dur, end_padding, merge_threshold, audio)
 
 
 def _sentences_from_words(
@@ -194,6 +225,8 @@ def _sentences_from_words(
     min_dur: float,
     max_dur: float,
     end_padding: float = 0.15,
+    merge_threshold: float = 2.0,
+    audio=None,
 ) -> List[Dict]:
     nlp = get_nlp()
 
@@ -201,7 +234,7 @@ def _sentences_from_words(
     offsets = []
     for w in words:
         start_char = len(full_text)
-        token = w["word"]
+        token = w["word"].strip()
         full_text += token
         end_char = len(full_text)
         offsets.append((start_char, end_char))
@@ -210,27 +243,29 @@ def _sentences_from_words(
     doc = nlp(full_text)
     sent_spans = list(doc.sents)
 
+    # Every Whisper word belongs to exactly one sentence. spaCy can split inside
+    # a Whisper token (URLs, punctuation, quotes); never duplicate that token.
+    cuts = {sent.end_char for sent in sent_spans}
     raw_sentences = []
-    for sent in sent_spans:
-        sent_start_char = sent.start_char
-        sent_end_char = sent.end_char
+    current_words = []
+    for i, word in enumerate(words):
+        current_words.append(word)
+        if offsets[i][1] in cuts and _ends_sentence(_word_text(current_words)):
+            raw_sentences.append(_word_segment(current_words))
+            current_words = []
+    if current_words:
+        raw_sentences.append(_word_segment(current_words))
 
-        matched_words = []
-        for i, (wstart, wend) in enumerate(offsets):
-            if wend > sent_start_char and wstart < sent_end_char:
-                matched_words.append(words[i])
+    return _merge_and_split(raw_sentences, min_dur, max_dur, end_padding, merge_threshold, audio)
 
-        if not matched_words:
-            continue
 
-        raw_sentences.append({
-            "start": matched_words[0]["start"],
-            "end": matched_words[-1]["end"],
-            "text": sent.text.strip(),
-            "words": matched_words,
-        })
-
-    return _merge_and_split(raw_sentences, min_dur, max_dur, end_padding)
+def _word_segment(words: List[Dict]) -> Dict:
+    return {
+        "start": words[0]["start"],
+        "end": words[-1]["end"],
+        "text": _word_text(words),
+        "words": list(words),
+    }
 
 
 def _merge_and_split(
@@ -238,141 +273,73 @@ def _merge_and_split(
     min_dur: float,
     max_dur: float,
     end_padding: float = 0.15,
+    merge_threshold: float = 2.0,
+    audio=None,
 ) -> List[Dict]:
+    """Group whole sentences around a soft duration target, then pad safely.
+
+    The legacy max_dur setting is now a target, not a hard upper bound. Only
+    complete short sentences are combined; a long sentence is never cut in half.
+    """
     if not segments:
         return []
+    if not all(math.isfinite(value) and value >= 0 for value in (min_dur, max_dur, end_padding, merge_threshold)):
+        raise ValueError("分句参数必须是非负有限数值")
 
-    merged = []
-    current = segments[0].copy()
-
-    for seg in segments[1:]:
-        current_dur = current["end"] - current["start"]
-        projected_dur = seg["end"] - current["start"]
-
-        if current_dur < min_dur and projected_dur <= max_dur:
-            current["end"] = seg["end"]
-            current["text"] = current["text"] + " " + seg["text"].strip()
-            # Keep merged word list so _split_long_segment has accurate timestamps
-            current["words"] = current.get("words", []) + seg.get("words", [])
-        else:
-            merged.append(current)
-            current = seg.copy()
-
-    merged.append(current)
+    target = max(float(max_dur), float(min_dur), 0.1)
+    count = len(segments)
+    costs = [float("inf")] * (count + 1)
+    following = [0] * count
+    costs[count] = 0.0
+    for i in range(count - 1, -1, -1):
+        for j in range(i, count):
+            if j > i and segments[j]["start"] - segments[j - 1]["end"] > merge_threshold:
+                break  # Do not merge across long pauses / separate turns.
+            duration = segments[j]["end"] - segments[i]["start"]
+            shortfall = max(0.0, min_dur - duration) / target
+            cost = ((duration - target) / target) ** 2 + 4 * shortfall ** 2 + costs[j + 1]
+            if cost < costs[i]:
+                costs[i] = cost
+                following[i] = j + 1
+            if duration >= target * 1.5:
+                break  # Whole long sentences remain valid candidates.
 
     result = []
-    for seg in merged:
-        if seg["end"] - seg["start"] > max_dur:
-            result.extend(_split_long_segment(seg, max_dur))
-        else:
-            result.append(seg)
+    i = 0
+    while i < count:
+        group = segments[i:following[i]]
+        result.append({
+            "start": float(group[0]["start"]),
+            "end": float(group[-1]["end"]),
+            "text": " ".join(s["text"].strip() for s in group),
+        })
+        i = following[i]
 
-    # Fix Whisper timestamp overlaps before adding padding
+    # Keep raw speech edges separate from playback padding. Adjacent segments
+    # share a safe boundary so compensation cannot include another sentence.
+    if audio is not None:
+        refine_segment_edges(result, audio)
     for i in range(len(result) - 1):
-        if result[i]["end"] > result[i + 1]["start"]:
-            result[i]["end"] = result[i + 1]["start"]
+        left, right = result[i], result[i + 1]
+        if left["end"] > right["start"]:
+            boundary = (left["end"] + right["start"]) / 2
+            left["end"] = right["start"] = boundary
 
-    END_PADDING = end_padding
     for i, seg in enumerate(result):
         seg["id"] = i
-        next_start = result[i + 1]["start"] if i + 1 < len(result) else None
-        padded_end = seg["end"] + END_PADDING
-        if next_start is not None:
-            padded_end = min(padded_end, next_start)
-        seg["end"] = round(padded_end, 3)
-        seg.pop("words", None)
-
-    return result
-
-
-def _split_long_segment(seg: Dict, max_dur: float) -> List[Dict]:
-    """Split using actual word timestamps; fall back to character ratio if unavailable."""
-    word_list = seg.get("words", [])
-
-    if len(word_list) >= 2:
-        return _split_by_words(seg, word_list, max_dur)
-
-    # Fallback for SRT segments (no word timestamps): estimate by character position
-    text = seg["text"]
-    duration = seg["end"] - seg["start"]
-    start = seg["start"]
-
-    candidates = []
-    for i, char in enumerate(text):
-        if char in ".?!":
-            ratio = (i + 1) / len(text)
-            split_time = start + duration * ratio
-            if max_dur * 0.25 < (split_time - start) < duration * 0.75:
-                candidates.append((i + 1, split_time))
-
-    if candidates:
-        mid_time = start + duration / 2
-        idx, split_time = min(candidates, key=lambda c: abs(c[1] - mid_time))
-        first  = {"start": start,      "end": split_time,  "text": text[:idx].strip()}
-        second = {"start": split_time, "end": seg["end"],  "text": text[idx:].strip()}
-    else:
-        fallback_words = text.split()
-        if len(fallback_words) <= 1:
-            return [{k: v for k, v in seg.items() if k != "words"}]
-        mid_idx = len(fallback_words) // 2
-        first_text  = " ".join(fallback_words[:mid_idx])
-        second_text = " ".join(fallback_words[mid_idx:])
-        ratio = len(first_text) / max(len(text), 1)
-        mid_time = start + duration * ratio
-        first  = {"start": start,    "end": mid_time,    "text": first_text}
-        second = {"start": mid_time, "end": seg["end"],  "text": second_text}
-
-    result = []
-    for part in [first, second]:
-        if part["end"] - part["start"] > max_dur:
-            result.extend(_split_long_segment(part, max_dur))
-        else:
-            result.append(part)
-    return result
-
-
-def _split_by_words(seg: Dict, word_list: List[Dict], max_dur: float) -> List[Dict]:
-    """Split at a word boundary: prefer sentence-ending punctuation near midpoint."""
-    duration = seg["end"] - seg["start"]
-    mid_time = seg["start"] + duration / 2
-
-    # Look for sentence-ending punctuation that's not too close to either end
-    candidates = []
-    for i, w in enumerate(word_list[:-1]):
-        if w["word"].rstrip()[-1:] in ".?!":
-            pos_ratio = (w["end"] - seg["start"]) / duration
-            if 0.2 < pos_ratio < 0.8:
-                candidates.append(i)
-
-    if candidates:
-        split_idx = min(candidates, key=lambda i: abs(word_list[i]["end"] - mid_time))
-    else:
-        # No good punctuation — split at word boundary closest to time midpoint
-        split_idx = min(
-            range(len(word_list) - 1),
-            key=lambda i: abs(word_list[i]["end"] - mid_time),
+        seg["speech_start"] = round(seg["start"], 3)
+        seg["speech_end"] = round(seg["end"], 3)
+        seg["start_limit"] = round(
+            (result[i - 1]["speech_end"] + seg["start"]) / 2 if i else 0.0, 3,
         )
-
-    first_words  = word_list[:split_idx + 1]
-    second_words = word_list[split_idx + 1:]
-
-    first = {
-        "start": first_words[0]["start"],
-        "end":   first_words[-1]["end"],
-        "text":  "".join(w["word"] for w in first_words).strip(),
-        "words": first_words,
-    }
-    second = {
-        "start": second_words[0]["start"],
-        "end":   second_words[-1]["end"],
-        "text":  "".join(w["word"] for w in second_words).strip(),
-        "words": second_words,
-    }
-
-    result = []
-    for part in [first, second]:
-        if part["end"] - part["start"] > max_dur:
-            result.extend(_split_long_segment(part, max_dur))
-        else:
-            result.append(part)
+        next_start = result[i + 1]["start"] if i + 1 < len(result) else None
+        end_limit = (seg["end"] + next_start) / 2 if next_start is not None else None
+        if audio is not None and end_limit is None:
+            end_limit = len(audio) / 16000
+        seg["end_limit"] = round(end_limit, 3) if end_limit is not None else None
+        padded_end = seg["end"] + max(0.0, end_padding)
+        if end_limit is not None:
+            padded_end = min(padded_end, end_limit)
+        seg["start"] = seg["speech_start"]
+        seg["end"] = round(padded_end, 3)
     return result
