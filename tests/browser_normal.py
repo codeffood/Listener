@@ -66,6 +66,8 @@ def main():
                     page.locator('#library-scroll').get_by_role('button', name='▶ 播放', exact=True).click()
                     page.wait_for_function('Alpine.$data(document.body).segments.length===2')
                     control = page.get_by_label('普通播放速度', exact=True)
+                    page.wait_for_function("document.querySelector('select[aria-label=\"普通播放速度\"]').value==='1'")
+                    assert page.evaluate('Alpine.$data(document.body)._audio.playbackRate') == 1
                     control.select_option('0.8')
                     page.wait_for_function('Alpine.$data(document.body)._audio.playbackRate===0.8')
                     assert page.evaluate('Alpine.$data(document.body)._audio.defaultPlaybackRate') == 0.8
@@ -167,6 +169,8 @@ def main():
                     page.locator('#library-scroll').get_by_role('button', name='▶ 播放', exact=True).click()
                     page.wait_for_function('time=>!Alpine.$data(document.body)._audio.seeking && Math.abs(Alpine.$data(document.body)._audio.currentTime-time)<0.05', arg=position)
                     assert not page.evaluate('Alpine.$data(document.body).playing')
+                    control = page.get_by_label('普通播放速度', exact=True)
+                    assert control.input_value() == '0.75'
                     assert not errors, errors
                     print('REAL_BROWSER_NORMAL_SPEED_REPEAT_RENDER_COPY_CLIPBOARD_HTTP_FALLBACK_NO_ROW_PLAY_MOBILE_PERSIST_OK')
                 finally:

@@ -515,8 +515,11 @@ function app() {
 
     // ── 核心 seek ─────────────────────────────────────────
     loadNormalSpeed() {
+      this.normalSpeed = 1;
       try {
-        const saved = localStorage.getItem('listener.normal-speed.v1');
+        // New preference version intentionally resets legacy slow defaults once.
+        // Explicit choices made with this UI still persist on subsequent visits.
+        const saved = localStorage.getItem('listener.normal-speed.v2');
         const speed = saved === null ? 1 : Number(saved);
         if (Number.isFinite(speed) && speed >= 0.5 && speed <= 2) this.normalSpeed = speed;
       } catch { /* Keep default in restricted browsers. */ }
@@ -538,7 +541,7 @@ function app() {
       if (speed === this.normalSpeed) return;
       this.normalSpeed = speed;
       this._applyNormalSpeed();
-      try { localStorage.setItem('listener.normal-speed.v1', String(speed)); } catch { /* Session only. */ }
+      try { localStorage.setItem('listener.normal-speed.v2', String(speed)); } catch { /* Session only. */ }
       if (!this.intensiveMode && this.repeatMode && this._clipActive) {
         // Render a fresh clip, not a second browser stretch. During the repeat
         // gap preserve its timer; the next scheduled play uses the new speed.

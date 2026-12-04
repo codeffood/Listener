@@ -223,7 +223,7 @@
           <select :value="normalSpeed" @change="setNormalSpeed($event.target.value)" aria-label="普通播放速度"
             class="bg-gray-800 border border-gray-700 rounded px-2 py-1.5 text-sm">
             <template x-for="speed in Array.from({length:31}, (_, i) => Math.round((0.5+i*0.05)*100)/100)" :key="speed">
-              <option :value="speed" x-text="speed.toFixed(2).replace(/0$/, '') + '×'"></option>
+              <option :value="speed" :selected="speed===normalSpeed" x-text="speed.toFixed(2).replace(/0$/, '') + '×'"></option>
             </template>
           </select>
           <button @click="adjustNormalSpeed(0.1)" :disabled="normalSpeed>=2" aria-label="普通播放加速"

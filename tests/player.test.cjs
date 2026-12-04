@@ -715,6 +715,23 @@ test('normal speed changes full playback without seeking and persists independen
   assert.equal(player.normalSpeed, 0.75);
 });
 
+test('normal playback starts at 1x and ignores legacy 0.5 preference once', async () => {
+  for (const storage of [new Map(), new Map([['listener.normal-speed.v1', '0.5']]),
+    new Map([['listener.normal-speed.v2', 'invalid']])]) {
+    const { player, audio } = await setup(storage);
+    assert.equal(player.normalSpeed, 1);
+    assert.equal(audio.playbackRate, 1);
+    assert.equal(audio.defaultPlaybackRate, 1);
+    assert.equal(player.listeningPlan.rounds[0].speed, 0.8);
+  }
+  const storage = new Map([['listener.normal-speed.v1', '0.5']]);
+  const { player } = await setup(storage);
+  player.setNormalSpeed(0.8);
+  const reopened = await setup(storage);
+  assert.equal(reopened.player.normalSpeed, 0.8);
+  assert.equal(storage.get('listener.normal-speed.v2'), '0.8');
+});
+
 test('normal repeat uses server tempo once, changes current clip and keeps repeat counter', async () => {
   const { player, context, audio } = await setup();
   const requests = [];
