@@ -19,15 +19,17 @@ def timed_words(text, start=0.0, step=0.5):
 
 
 class SegmentationTests(unittest.TestCase):
-    def test_complete_long_sentence_is_not_hard_split(self):
+    def test_long_sentence_splits_only_at_complete_clause_not_fixed_time(self):
         text = "Although the journey took much longer than expected, we finally arrived at the station safely."
         words = timed_words(text, step=1.0)
         for split in (_sentences_from_words, _sentences_from_punctuation):
             with self.subTest(split=split.__name__):
                 result = split(words, 2, 5, 0)
-                self.assertEqual(len(result), 1)
-                self.assertEqual(result[0]["text"], text)
-                self.assertGreater(result[0]["end"], 5)
+                self.assertEqual(len(result), 2)
+                self.assertEqual(' '.join(s['text'] for s in result), text)
+                self.assertEqual(result[0]['text'], 'Although the journey took much longer than expected,')
+                self.assertEqual(result[1]['text'], 'we finally arrived at the station safely.')
+                self.assertGreater(result[0]['end'], 5)
 
     def test_short_whole_sentences_group_near_target(self):
         sentences = [{"start": i * 3, "end": (i + 1) * 3,
@@ -150,6 +152,80 @@ class SegmentationTests(unittest.TestCase):
         decode.assert_called_once_with("test.wav")
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0]["speech_start"], 0.5)
+
+    def test_missing_punctuation_dialogue_splits_at_clauses_for_dynamic_targets(self):
+        text = ("today we are talking about the start of a new year so we're going to talk about some of our plans "
+                "for the new year and we'll also make some new year's resolutions so this is a tradition where people "
+                "make promises to themselves for the new year yeah they're difficult to keep aren't they they are "
+                "but we try anyway exactly so are you excited about the new year Neil I think so 2026 can you believe it.")
+        words = timed_words(text, step=30/len(text.split()))
+        sizes = []
+        for target in (5, 8, 12):
+            result = _sentences_from_words(words, target, target, 0)
+            self.assertEqual(' '.join(s['text'] for s in result), text)
+            self.assertTrue(all(s['end']-s['start'] <= target*2 for s in result))
+            self.assertTrue(all(s['target_duration'] == target for s in result))
+            self.assertEqual([w for s in result for w in s['words']], words)
+            self.assertTrue(all(not s['text'].endswith('yeah') for s in result))
+            sizes.append(len(result))
+        self.assertGreater(sizes[0], sizes[-1])
+
+    def test_punctuation_variations_do_not_recreate_giant_dialogue(self):
+        variants = [
+            "Today we discuss the new year so we share our plans and we make promises for the year yeah they are difficult but we keep trying anyway so are you excited I think so.",
+            "Today we discuss the new year. So we share our plans and we make promises for the year. Yeah they are difficult but we keep trying anyway. So are you excited? I think so.",
+        ]
+        for text in variants:
+            words = timed_words(text, step=28/len(text.split()))
+            for splitter in (_sentences_from_words, _sentences_from_punctuation):
+                result = splitter(words, 5, 5, 0)
+                self.assertEqual(' '.join(s['text'] for s in result), text)
+                self.assertGreater(len(result), 2)
+                self.assertTrue(all(s['end']-s['start'] <= 10 for s in result))
+
+    def test_previous_women_around_boundary_remains_whole_without_safe_clause(self):
+        text = ("Figures from UN Women, an organisation promoting gender equality, suggest that every day women "
+                "around the world spend three hours more than men on unpaid care and domestic work.")
+        words = timed_words(text, step=10/len(text.split()))
+        # Even a pause cannot split subject from its attached phrase/predicate.
+        at = next(i for i,w in enumerate(words) if w['word'].strip() == 'around')
+        for word in words[at:]:
+            word['start'] += 0.5; word['end'] += 0.5
+        result = _sentences_from_words(words, 5, 5, 0)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]['text'], text)
+        self.assertTrue(result[0]['needs_boundary_review'])
+
+    def test_comma_splice_splits_at_independent_subject_not_example_list(self):
+        text = ("There is a very big difference between being a child who gets constantly exposed to this world of language "
+                "compared with trying to learn a language a few hours a week, there is quite a bit of evidence that some "
+                "explicit teaching of, for example, grammar and vocabulary is helpful.")
+        words = timed_words(text, step=17/len(text.split()))
+        result = _sentences_from_words(words, 5, 5, 0)
+        self.assertEqual(len(result), 2)
+        self.assertTrue(result[0]['text'].endswith('a week,'))
+        self.assertTrue(result[1]['text'].startswith('there is'))
+        self.assertIn('for example, grammar and vocabulary', result[1]['text'])
+
+    def test_short_complete_reply_not_glued_to_oversized_turn(self):
+        text = "Got you. So it would be helpful to try to mimic what children do, which is full immersion, but realistically you're not going to get to those levels."
+        words = timed_words(text, step=10/len(text.split()))
+        result = _sentences_from_words(words, 5, 5, 0)
+        self.assertEqual(result[0]['text'], 'Got you.')
+        self.assertGreater(len(result), 2)
+
+    def test_indivisible_long_phrase_is_flagged_not_cut_by_word_ratio(self):
+        text = 'The enormous train carrying passengers and luggage arrived safely at the station.'
+        words = timed_words(text, step=2)
+        result = _sentences_from_words(words, 5, 5, 0)
+        self.assertEqual(len(result), 1)
+        self.assertTrue(result[0]['needs_boundary_review'])
+
+    def test_short_reference_does_not_override_configured_target(self):
+        text = 'We finish our work. Then we go home.'
+        words = timed_words(text, step=1)
+        result = _sentences_from_words(words, 30, 5, 0)
+        self.assertTrue(all(s['target_duration'] == 5 for s in result))
 
 
 if __name__ == "__main__":

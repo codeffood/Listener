@@ -10,6 +10,7 @@ import spacy
 from faster_whisper.audio import decode_audio
 
 from core.audio import refine_segment_edges
+from core.segmentation import split_long_utterance, SEGMENTATION_VERSION
 
 _model_cache: Dict[str, WhisperModel] = {}
 _nlp = None
@@ -276,27 +277,38 @@ def _merge_and_split(
     merge_threshold: float = 2.0,
     audio=None,
 ) -> List[Dict]:
-    """Group whole sentences around a soft duration target, then pad safely.
+    """Group sentences around a soft target, splitting long timed utterances.
 
     The legacy max_dur setting is now a target, not a hard upper bound. Only
-    complete short sentences are combined; a long sentence is never cut in half.
+    credible clause/turn boundaries are required; no word/character-ratio cuts.
     """
     if not segments:
         return []
     if not all(math.isfinite(value) and value >= 0 for value in (min_dur, max_dur, end_padding, merge_threshold)):
         raise ValueError("分句参数必须是非负有限数值")
 
-    target = max(float(max_dur), float(min_dur), 0.1)
+    target = max(float(max_dur), 0.1)
+    expanded = []
+    for segment in segments:
+        if segment.get('words') and segment['end'] - segment['start'] > target * 1.5:
+            expanded.extend(split_long_utterance(segment, target, get_nlp()))
+        else:
+            expanded.append(segment.copy())
+    segments = expanded
     count = len(segments)
     costs = [float("inf")] * (count + 1)
     following = [0] * count
     costs[count] = 0.0
     for i in range(count - 1, -1, -1):
         for j in range(i, count):
+            if j > i and segments[j].get('_keep_boundary'):
+                break
             if j > i and segments[j]["start"] - segments[j - 1]["end"] > merge_threshold:
                 break  # Do not merge across long pauses / separate turns.
             duration = segments[j]["end"] - segments[i]["start"]
-            shortfall = max(0.0, min_dur - duration) / target
+            if j > i and duration > target * 1.5:
+                break  # Do not glue a short response to an oversized long turn.
+            shortfall = max(0.0, min(min_dur, target * 0.35) - duration) / target
             cost = ((duration - target) / target) ** 2 + 4 * shortfall ** 2 + costs[j + 1]
             if cost < costs[i]:
                 costs[i] = cost
@@ -312,7 +324,14 @@ def _merge_and_split(
             "start": float(group[0]["start"]),
             "end": float(group[-1]["end"]),
             "text": " ".join(s["text"].strip() for s in group),
+            "segmentation_version": SEGMENTATION_VERSION,
+            "target_duration": target,
         })
+        if group[0].get('boundary_reason'):
+            result[-1]['boundary_reason'] = group[0]['boundary_reason']
+        word_list = [w for s in group for w in s.get('words', [])]
+        if word_list:
+            result[-1]['words'] = word_list
         i = following[i]
 
     # Keep raw speech edges separate from playback padding. Adjacent segments
@@ -329,6 +348,8 @@ def _merge_and_split(
         seg["id"] = i
         seg["speech_start"] = round(seg["start"], 3)
         seg["speech_end"] = round(seg["end"], 3)
+        if seg['speech_end'] - seg['speech_start'] > target * 2:
+            seg['needs_boundary_review'] = True
         seg["start_limit"] = round(
             (result[i - 1]["speech_end"] + seg["start"]) / 2 if i else 0.0, 3,
         )

@@ -117,6 +117,11 @@ assert _tempo_renderer()[1]=='rubberband', '109 requires Rubber Band high-qualit
 print('SERVER_RUBBERBAND_RENDERER_VERIFIED')
 '''
         run('docker', 'run', '--rm', '--network', 'none', '--tmpfs', '/app/data', image, 'python', '-c', validation)
+        # Image build/tests can take minutes. Recheck immediately before cutover
+        # in case a user submitted work after the initial idle check.
+        with urllib.request.urlopen('http://127.0.0.1:19080/api/jobs', timeout=5) as response:
+            assert not json.load(response).get('active', []), '部署准备期间新增了分句任务，停止切换以避免中断'
+        assert container()['Id'] == current['Id'], 'Container changed during deployment preparation'
         backup.mkdir(mode=0o700)
         (backup / 'container-inspect.json').write_text(json.dumps(current, indent=2))
         (backup / 'release-manifest.json').write_text(json.dumps(manifest, indent=2))

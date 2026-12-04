@@ -62,6 +62,7 @@
         <p x-show="segments.length && segments[0].speech_start === undefined" class="mb-3 text-xs text-amber-400">
           当前为旧版分句缓存，建议点击「重新分句」以启用完整句子和新边界校准。
         </p>
+        <p x-show="segments.length && !segments[0].segmentation_version" class="mb-3 text-xs text-amber-400">当前缓存尚未使用超长意群分句，重新分句后生效。</p>
 
         <div class="flex items-center gap-2 mb-4">
           <button @click="intensiveMode && exitIntensiveMode()" :class="!intensiveMode ? 'bg-blue-700 text-white' : 'bg-gray-800 text-gray-400'"
@@ -337,7 +338,10 @@
                 <span class="text-xs w-5 shrink-0 text-right font-mono"
                   :class="idx === currentSegIdx ? 'text-blue-200' : 'text-gray-600 group-hover:text-gray-400'"
                   x-text="idx+1"></span>
-                <p class="segment-text text-sm leading-relaxed flex-1 min-w-0" x-text="hideText ? '···' : seg.text"></p>
+                <div class="segment-text text-sm leading-relaxed flex-1 min-w-0">
+                  <p x-text="hideText ? '···' : seg.text"></p>
+                  <span x-show="seg.needs_boundary_review" class="text-xs text-amber-400" title="没有可靠词级意群边界，保留原句而非机械截断">较长，建议核对边界</span>
+                </div>
                 <span class="text-xs shrink-0 font-mono tabular-nums"
                   :class="idx === currentSegIdx ? 'text-blue-200' : 'text-gray-600 group-hover:text-gray-400'"
                   x-text="formatTime(seg.start)"></span>
