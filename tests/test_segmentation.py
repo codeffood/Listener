@@ -227,6 +227,73 @@ class SegmentationTests(unittest.TestCase):
         result = _sentences_from_words(words, 30, 5, 0)
         self.assertTrue(all(s['target_duration'] == 5 for s in result))
 
+    def test_reported_once_intro_stays_with_subject_and_remaining_clause(self):
+        text = ("Well, usually once Christmas and New Year are over we have the two darkest, saddest months "
+                "of the year in January and February and normally I really just wish that those months go "
+                "away and that we get into spring.")
+        words = timed_words(text)
+        for target in (5, 8, 12):
+            for splitter in (_sentences_from_words, _sentences_from_punctuation):
+                with self.subTest(target=target, splitter=splitter.__name__):
+                    result = splitter(words, target, target, 0)
+                    self.assertEqual(' '.join(s['text'] for s in result), text)
+                    self.assertEqual([w for s in result for w in s['words']], words)
+                    self.assertTrue(result[0]['text'].startswith('Well, usually once Christmas and New Year are over'))
+                    self.assertNotIn('Well, usually once', [s['text'] for s in result])
+                    self.assertTrue(all(s['segmentation_version'] == 3 for s in result))
+                    # This is not a fixed 5-second slice; accept a longer complete
+                    # thought instead of manufacturing an introductory fragment.
+                    self.assertLessEqual(len(result), 3)
+
+    def test_clause_introducers_remain_with_their_clauses_even_after_a_pause(self):
+        cases = [
+            ('once', 'Christmas and New Year are over we have the two darkest months of the year and we hope for spring.'),
+            ('when', 'the summer holidays are over we return to school and we start learning new subjects.'),
+            ('while', 'the children are sleeping we finish the housework and we prepare the meals for tomorrow.'),
+            ('because', 'the weather is so cold we stay indoors and we enjoy reading books together.'),
+            ('although', 'the weather is very cold we enjoy walking outdoors and we wear warm clothes.'),
+        ]
+        for introducer, rest in cases:
+            text = 'Well usually ' + introducer + ' ' + rest
+            words = timed_words(text)
+            # A real pause after the lead-in is not permission to detach its
+            # subordinate clause or emit a predicate-free "Well usually".
+            for word in words[3:]:
+                word['start'] += 0.6
+                word['end'] += 0.6
+            with self.subTest(introducer=introducer):
+                result = _sentences_from_words(words, 5, 5, 0)
+                self.assertEqual(' '.join(s['text'] for s in result), text)
+                self.assertGreater(len(result[0]['words']), 3)
+                self.assertTrue(all(not s['text'].split()[-1].strip(',.?!').lower() == introducer for s in result[:-1]))
+
+    def test_complete_subordinate_clause_can_split_at_comma_not_after_introducer(self):
+        text = ('Well, usually once Christmas and New Year are over, we have the two darkest, saddest months '
+                'of the year in January and February, and normally I really just wish that those months go '
+                'away and that we get into spring.')
+        result = _sentences_from_words(timed_words(text), 5, 5, 0)
+        self.assertEqual(' '.join(s['text'] for s in result), text)
+        self.assertTrue(result[0]['text'].startswith('Well, usually once Christmas and New Year are over,'))
+        self.assertLessEqual(len(result), 3)
+
+    def test_adv_intro_without_predicate_not_cut_off_from_independent_statement(self):
+        text = 'Well usually in the winter months we stay indoors and we spend time reading books together.'
+        words = timed_words(text)
+        result = _sentences_from_words(words, 5, 5, 0)
+        self.assertEqual(' '.join(s['text'] for s in result), text)
+        self.assertTrue('we stay indoors' in result[0]['text'])
+
+    def test_incomplete_complement_and_short_response_are_not_split_as_leadins(self):
+        text = 'We really want to spend some time with our family because we miss them and we enjoy their company.'
+        result = _sentences_from_words(timed_words(text), 5, 5, 0)
+        self.assertEqual(' '.join(s['text'] for s in result), text)
+        for segment in result[:-1]:
+            self.assertNotIn(segment['text'].lower(), ['we really want', 'we really want to'])
+        short = 'Well usually once'
+        result = _sentences_from_words(timed_words(short), 5, 5, 0)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]['text'], short)
+
 
 if __name__ == "__main__":
     unittest.main()

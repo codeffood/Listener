@@ -62,7 +62,7 @@
         <p x-show="segments.length && segments[0].speech_start === undefined" class="mb-3 text-xs text-amber-400">
           当前为旧版分句缓存，建议点击「重新分句」以启用完整句子和新边界校准。
         </p>
-        <p x-show="segments.length && !segments[0].segmentation_version" class="mb-3 text-xs text-amber-400">当前缓存尚未使用超长意群分句，重新分句后生效。</p>
+        <p x-show="segments.length && (segments[0].segmentation_version || 0) < 3" class="mb-3 text-xs text-amber-400">当前缓存尚未使用新版完整意群保护，重新分句后生效；原结果未自动修改。</p>
 
         <div class="flex items-center gap-2 mb-4">
           <button @click="intensiveMode && exitIntensiveMode()" :class="!intensiveMode ? 'bg-blue-700 text-white' : 'bg-gray-800 text-gray-400'"

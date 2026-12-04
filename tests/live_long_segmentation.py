@@ -9,6 +9,7 @@ import tempfile
 
 from core.audio import extract_wav
 from core.transcriber import transcribe
+from core.segmentation import SEGMENTATION_VERSION
 
 
 def main():
@@ -23,9 +24,9 @@ def main():
             print(f"SEGMENT {seg['id']+1}: {duration:.3f}s {seg['text']}", flush=True)
         assert len(result) >= 3, 'Reported long dialogue still not split'
         assert max(s['speech_end'] - s['speech_start'] for s in result) < 20, 'Giant excerpt retained'
-        assert all(s['segmentation_version'] == 2 for s in result)
+        assert all(s['segmentation_version'] == SEGMENTATION_VERSION for s in result)
         assert all(s.get('words') for s in result)
-        print('REAL_REPORTED_EXCERPT_SPLIT_VERSION2_WORDS_OK_NO_PRODUCTION_WRITES', flush=True)
+        print('REAL_REPORTED_EXCERPT_SPLIT_WORDS_OK_NO_PRODUCTION_WRITES', flush=True)
 
 
 if __name__ == '__main__':
