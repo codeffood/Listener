@@ -2,17 +2,19 @@
 
 音频／视频复读和英语精听工具。此目录是当前维护基线，不再使用 `AI-Local` 或视频测试版名称。
 
-- 本地项目：`C:\VSProjects\English\Listener\20261207`
+- 本地项目：`C:\VSProjects\English\Listener\20261207\Listener_Prod`
 - GitHub：<https://github.com/codeffood/Listener>，`main` 与 `R720` 同步维护。
-- 109：<http://192.168.100.109:19080>，容器 `listener`，当前运行镜像 `listener:20261207-2`。
-- 本次整理保持运行代码不变，未引入 SaT 或普通分句第4版候选算法。
+- 109：<http://192.168.100.109:19080>，容器 `listener`，本次发布镜像 `listener:20261207-4`。
+- 44：<http://192.168.100.44:19080>，容器 `listener-r720`，本次发布镜像 `listener:20261207-2`。
+- 两台应用代码一致，配置/数据独立；未引入 SaT 或普通分句第4版候选算法。
 
 ## 功能
 
 - 本地上传和 WebDAV/NAS 浏览；音频、视频独立入库，不自动用视频替代 MP3。
 - 文件夹树、拖拽分类、搜索、分页、排序与滚动记忆；文件夹全选跨分页，遵循筛选、不包含子文件夹。
 - 「全部文件」计数包含已分组和未分组，列表只显示未分组文件；归档恢复保留分句。
-- faster-whisper CPU 识别、后台单任务队列、任务状态和等待任务删除；可选择同名 SRT。
+- faster-whisper CPU识别、可配置本机并发、远端执行、任务报表批量操作；可选择同名SRT。
+- 执行位置统一在设置页保存，默认本机。单文件、重新分句、文件夹批量及重试不再询问执行位置；服务器读取已保存配置。
 - 普通播放默认 1.0 倍速，可设 0.5–2.0 倍速，独立记忆文件播放进度；逐句复制。
 - 音频和视频单句复读；精听使用纯音频，支持盲听／挖空／全文播放计划。
 - 挖空支持全部挖空、提示与校验；横向排版，Space／Tab／Enter 跳空，可边听边填。
@@ -24,10 +26,10 @@
 Python 安装程序依赖后，安装英文句法模型：
 
 ```powershell
-Set-Location -LiteralPath 'C:\VSProjects\English\Listener\20261207'
+Set-Location -LiteralPath 'C:\VSProjects\English\Listener\20261207\Listener_Prod'
 python -m pip install -r requirements.txt
 python -m spacy download en_core_web_sm
-& 'C:\VSProjects\English\Listener\20261207\start-local.ps1'
+& 'C:\VSProjects\English\Listener\20261207\Listener_Prod\start-local.ps1'
 ```
 
 打开 <http://127.0.0.1:19082>。Python 运行使用当前目录下的 `data/`，与服务器数据独立。
@@ -37,7 +39,7 @@ python -m spacy download en_core_web_sm
 Docker 本机开发配置：
 
 ```powershell
-Set-Location -LiteralPath 'C:\VSProjects\English\Listener\20261207'
+Set-Location -LiteralPath 'C:\VSProjects\English\Listener\20261207\Listener_Prod'
 docker compose up -d --build
 ```
 
@@ -89,18 +91,19 @@ AI为**手动可选功能**，新转录完成后不会自动调用。设置页�
 - 同stem的旧缓存存在歧义时拒绝修改，不擅自将不同NAS、MP3或视频缓存混用。
 
 109目录、发布验证、回退和清理规则见 [deployment/OPERATIONS.md](deployment/OPERATIONS.md)。
+远端协议、NAS直读、断线恢复、批量操作与限制见 [REMOTE.md](REMOTE.md)。
 已知限制在上述各节说明，旧实验日志和复制基线不再作为当前文档保留。
 
 ## 回归测试
 
 ```powershell
-Set-Location -LiteralPath 'C:\VSProjects\English\Listener\20261207'
+Set-Location -LiteralPath 'C:\VSProjects\English\Listener\20261207\Listener_Prod'
 python -m unittest discover -s tests -p 'test_*.py' -v
 node --test tests/player.test.cjs
 python tests/browser_ai.py
 ```
 
-现有149项后端、76项前端逻辑测试；另有8套Chrome回归，覆盖文件库、NAS、队列、普通播放、
+现有179项后端、80项前端逻辑测试；另有9套Chrome回归，覆盖文件库、NAS、队列、普通播放、
 精听、视频、文字修正及AI预览应用。浏览器测试需开发环境已安装 Playwright 和 Chrome，
 使用隔离临时数据，不调用付费API。测试通过不等于所有英语句界正确或API模型质量已验收。
 `tests/live_long_segmentation.py` 是可选真实音频集成测试，只针对指定片段，不在常规测试自动执行。

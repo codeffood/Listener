@@ -16,12 +16,27 @@ from api.listening import router as listening_router
 from api.jobs import router as jobs_router, queue
 from api.segments import router as segments_router
 from api.ai_review import router as ai_router
+from api.compute import router as compute_router,cleanup_expired
+from api.execution import router as execution_router
 
 @asynccontextmanager
 async def lifespan(app):
     queue.start()
-    yield
-    queue.stop()
+    import asyncio
+    async def cleanup():
+        while True:
+            try:await asyncio.to_thread(cleanup_expired)
+            except Exception:pass
+            await asyncio.sleep(300)
+    task=asyncio.create_task(cleanup())
+    try:
+        yield
+    finally:
+        task.cancel()
+        from contextlib import suppress
+        with suppress(asyncio.CancelledError):
+            await task
+        queue.stop()
 
 
 app = FastAPI(title="Listener", lifespan=lifespan)
@@ -40,6 +55,14 @@ async def ai_response_safety(request, call_next):
                 return JSONResponse(status_code=403, content={'detail': '拒绝跨站 AI 操作'}, headers={'Cache-Control': 'no-store'})
         response = await call_next(request)
         response.headers['Cache-Control'] = 'no-store'
+        return response
+    if request.url.path.startswith(('/api/execution/','/api/compute/')):
+        from urllib.parse import urlsplit
+        origin=request.headers.get('origin')
+        if request.method not in ('GET','HEAD','OPTIONS') and origin and (urlsplit(origin).scheme not in ('http','https') or urlsplit(origin).netloc!=request.headers.get('host')):
+            return JSONResponse(status_code=403,content={'detail':'拒绝跨站计算配置或任务写入'})
+        response=await call_next(request)
+        response.headers['Cache-Control']='no-store'
         return response
     return await call_next(request)
 
@@ -61,6 +84,8 @@ app.include_router(listening_router)
 app.include_router(jobs_router)
 app.include_router(segments_router)
 app.include_router(ai_router)
+app.include_router(compute_router)
+app.include_router(execution_router)
 
 app.mount("/static", StaticFiles(directory="frontend"), name="static")
 
@@ -69,7 +94,7 @@ Path("data/cache").mkdir(parents=True, exist_ok=True)
 Path("data/archive").mkdir(parents=True, exist_ok=True)
 
 # Bust stale mobile CSS/JS after every code update without touching user data.
-_assets = ["style.css", "library-ui.js", "jobs-ui.js", "normal-progress.js", "intensive.js", "text-editor.js", "ai-review.js", "player.js"]
+_assets = ["style.css", "library-ui.js", "jobs-ui.js", "execution-ui.js", "normal-progress.js", "intensive.js", "text-editor.js", "ai-review.js", "player.js"]
 _asset_version = hashlib.sha256(b"".join((Path("frontend") / name).read_bytes() for name in _assets)).hexdigest()[:12]
 
 

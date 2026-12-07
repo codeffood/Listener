@@ -44,6 +44,18 @@ def file_hashes(root):
     return result
 
 
+def task_snapshot(path):
+    """Logical task contents permit ONLY the known additive schema migration."""
+    import sqlite3
+    if not path.is_file():return None
+    connection=sqlite3.connect(f'file:{path}?mode=ro',uri=True)
+    try:
+        columns=[row[1] for row in connection.execute('PRAGMA table_info(jobs)')]
+        rows=connection.execute('SELECT '+','.join('"'+name+'"' for name in columns)+' FROM jobs ORDER BY sequence').fetchall()
+        return {'columns':columns,'rows':rows}
+    finally:connection.close()
+
+
 def container():
     return json.loads(subprocess.check_output(['docker', 'inspect', 'listener']))[0]
 
@@ -156,6 +168,11 @@ assert c.get('/api/listening/plan').status_code==200
 assert c.get('/static/intensive.js').status_code==200
 assert c.get('/api/jobs').status_code==200
 assert c.get('/static/jobs-ui.js').status_code==200
+assert c.get('/static/execution-ui.js').status_code==200
+assert c.get('/api/execution/config').json()['default_mode']=='local'
+assert not c.get('/api/compute/info').json()['receive_enabled']
+assert '/api/compute/tasks' in c.get('/openapi.json').json()['paths']
+assert '/api/jobs/bulk' in c.get('/openapi.json').json()['paths']
 assert c.get('/static/text-editor.js').status_code==200
 assert '/api/segments/text' in c.get('/openapi.json').json()['paths']
 assert '全选当前文件夹' in c.get('/').text
@@ -197,6 +214,7 @@ print('SERVER_RUBBERBAND_RENDERER_VERIFIED')
         compose = ['docker', 'compose', '-p', 'listener', '--env-file', str(PROGRAM / '.env'), '-f', str(PROGRAM / 'docker-compose.yml')]
         try:
             baseline = file_hashes(DATA)
+            tasks_before=task_snapshot(DATA/'transcription-jobs.sqlite3')
             excluded = [name for name in baseline if Path(name).parts[:3] == ('cache', 'nas', 'audio')]
             (backup / 'backup-policy.json').write_text(json.dumps({'excluded_rebuildable_media': excluded,
                 'reason': 'NAS audio/video cache remains in place and is not backed up repeatedly'}, indent=2))
@@ -228,7 +246,15 @@ print('SERVER_RUBBERBAND_RENDERER_VERIFIED')
             run(*compose, 'config', '--quiet')
             run(*compose, 'up', '-d', '--no-build', '--pull', 'never', 'listener')
             health()
-            assert file_hashes(DATA) == baseline, 'Existing user data changed'
+            after_data=file_hashes(DATA)
+            tasks_after=task_snapshot(DATA/'transcription-jobs.sqlite3')
+            if tasks_before is not None:
+                assert set(tasks_after['columns'])-set(tasks_before['columns']) <= {'state','next_attempt'}
+                indices=[tasks_after['columns'].index(name) for name in tasks_before['columns']]
+                assert [tuple(row[i] for i in indices) for row in tasks_after['rows']]==tasks_before['rows'], 'Original tasks changed'
+            changed_data=[n for n,h in baseline.items() if after_data.get(n)!=h]
+            assert set(changed_data) <= ({'transcription-jobs.sqlite3'} if tasks_before else set()), 'Existing user data changed'
+            assert set(after_data)-set(baseline) <= {'execution-node.json'}, 'Unexpected startup files created'
             for name, digest in manifest.items():
                 if name != 'docker-compose.yml':
                     assert hashlib.sha256((PROGRAM / name).read_bytes()).hexdigest() == digest

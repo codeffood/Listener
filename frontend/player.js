@@ -132,6 +132,7 @@ function app() {
       });
       await this.loadSettings();
       await this.loadAIConfig();
+    await this.loadExecutionConfig();
       if (this.$watch) this.$watch('tab', value => {
         if (value !== 'settings') { this.aiKeyDraft = ''; this.aiClearKey = false; }
       });
@@ -476,6 +477,7 @@ function app() {
 
     async reTranscribe() {
       if (!this.currentFile) return;
+      const fileKey=this.normalFileKey();
       if (this.transcribingFiles[this._currentNasIdx !== null ? this._currentNasPath : this.currentFile]) {
         this.playbackError = '当前文件正在排队或分句，请等待完成或在任务报表中取消等待任务。';
         return;
@@ -484,6 +486,7 @@ function app() {
         this.playbackError = this.wdError;
         return;
       }
+      if(fileKey!==this.normalFileKey())return;
       this.segments = [];
       this.transcribeStatus = 'processing';
       this.transcribeError = '';
@@ -1300,6 +1303,7 @@ function app() {
     },
   };
   Object.defineProperties(state, Object.getOwnPropertyDescriptors(libraryUI()));
+  Object.defineProperties(state, Object.getOwnPropertyDescriptors(executionUI()));
   Object.defineProperties(state, Object.getOwnPropertyDescriptors(jobsUI()));
   Object.defineProperties(state, Object.getOwnPropertyDescriptors(normalProgressUI()));
   Object.defineProperties(state, Object.getOwnPropertyDescriptors(textEditorUI()));

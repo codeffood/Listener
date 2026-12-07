@@ -7,6 +7,7 @@ from pathlib import Path
 from faster_whisper import WhisperModel
 from typing import List, Dict, Optional
 import spacy
+import threading
 from faster_whisper.audio import decode_audio
 
 from core.audio import refine_segment_edges
@@ -14,23 +15,26 @@ from core.segmentation import split_long_utterance, SEGMENTATION_VERSION
 
 _model_cache: Dict[str, WhisperModel] = {}
 _nlp = None
+_model_lock = threading.RLock()
 
 
 def get_nlp():
     global _nlp
-    if _nlp is None:
-        _nlp = spacy.load("en_core_web_sm")
+    with _model_lock:
+        if _nlp is None:
+            _nlp = spacy.load("en_core_web_sm")
     return _nlp
 
 
 def get_model(model_name: str) -> WhisperModel:
-    if model_name not in _model_cache:
-        _model_cache[model_name] = WhisperModel(
-            model_name,
-            device="cpu",
-            compute_type="float32"
-        )
-    return _model_cache[model_name]
+    from core.execution import load_config
+    config=load_config();key=(model_name,config['cpu_threads'],config['workers'])
+    with _model_lock:
+        if key not in _model_cache:
+            _model_cache.clear()
+            _model_cache[key]=WhisperModel(model_name,device='cpu',compute_type='float32',
+                cpu_threads=config['cpu_threads'],num_workers=config['workers'])
+        return _model_cache[key]
 
 
 def transcribe(

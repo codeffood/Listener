@@ -116,7 +116,7 @@ def main():
                     page.wait_for_function('Alpine.$data(document.body).jobsReport.counts.error===1')
                     dialog.locator('details:visible summary').click()
                     assert dialog.get_by_text('Test failure details', exact=True).is_visible()
-                    dialog.locator('button:visible').filter(has_text='重试').click()
+                    dialog.get_by_role('button',name='重试',exact=True).click()
                     for _ in range(100):
                         if queue.report()['counts']['done'] == 3: break
                         time.sleep(0.02)

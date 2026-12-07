@@ -60,6 +60,7 @@ async function setup(storage = new Map()) {
   });
   vm.runInContext(readFileSync(join(__dirname, '..', 'frontend', 'library-ui.js'), 'utf8'), context);
   vm.runInContext(readFileSync(join(__dirname, '..', 'frontend', 'jobs-ui.js'), 'utf8'), context);
+  vm.runInContext(readFileSync(join(__dirname, '..', 'frontend', 'execution-ui.js'), 'utf8'), context);
   vm.runInContext(readFileSync(join(__dirname, '..', 'frontend', 'normal-progress.js'), 'utf8'), context);
   vm.runInContext(readFileSync(join(__dirname, '..', 'frontend', 'intensive.js'), 'utf8'), context);
   vm.runInContext(readFileSync(join(__dirname, '..', 'frontend', 'text-editor.js'), 'utf8'), context);
@@ -97,6 +98,71 @@ test('AI settings key uses isolated endpoint, never normal settings, and clears 
   assert.equal(player.aiConfig.has_api_key, true);
   assert.equal(player.settings.api_key, undefined);
   assert.ok(!JSON.stringify(player.aiConfig).includes('secret-test'));
+});
+
+test('submission delegates execution choice to saved server config, without a modal or stale browser override', async () => {
+  const {player,context}=await setup();
+  player.executionConfig.default_mode='remote';
+  assert.equal(player.chooseExecution,undefined);
+  const sent=[];
+  context.fetch=async(url,opt)=>{
+    if(url.startsWith('/api/files/transcribe/') || url==='/api/webdav/nas/transcribe'){
+      sent.push(JSON.parse(opt.body));return {ok:true,json:async()=>({status:'processing'})};
+    }
+    if(url.startsWith('/api/jobs?'))return {ok:true,json:async()=>({jobs:[],active:[],counts:{},total:0})};
+    return {ok:true,json:async()=>[]};
+  };
+  await player.submitTranscription({type:'local',name:'test.wav'});
+  await player.submitTranscription({type:'nas',nas_idx:0,path:'/test.mp3'});
+  assert.deepEqual(sent,[{}, {nas_idx:0,path:'/test.mp3'}]);
+  assert.equal(player.executionConfig.default_mode,'remote');
+});
+
+test('new node defaults to local and retry sends no per-task execution selection', async () => {
+  const {player,context}=await setup();
+  assert.equal(player.executionConfig.default_mode,'local');
+  const posts=[];
+  context.fetch=async(url,opt)=>{
+    if(url.includes('/retry')){posts.push({url,opt});return {ok:true,json:async()=>({submitted:1})};}
+    return {ok:true,json:async()=>({jobs:[],active:[],counts:{},total:0})};
+  };
+  await player.jobAction({id:'failed'},'retry');
+  assert.equal(posts.length,1);assert.equal(posts[0].opt.body,undefined);
+});
+
+test('bulk selection persists across reports and partial results retain failed IDs only', async () => {
+  const {player,context}=await setup();
+  player.jobsReport.jobs=[{id:'a'},{id:'b'}];player.selectJobsPage();
+  assert.deepEqual(Array.from(player.jobsSelected),['a','b']);
+  player.jobsReport.jobs=[{id:'c'}];player.selectJobsPage();
+  assert.deepEqual(Array.from(player.jobsSelected),['a','b','c']);
+  context.confirm=()=>true;
+  context.fetch=async (url,opt)=> {
+    if(url==='/api/jobs/bulk') {
+      const sent=JSON.parse(opt.body);assert.equal(sent.action,'cancel');
+      assert.deepEqual(sent.ids,['a','b','c']);
+      return {ok:true,json:async()=>({results:[{id:'a',success:true},{id:'b',success:false,reason:'running'},{id:'c',success:true}],succeeded:2,skipped:1})};
+    }
+    if(url.startsWith('/api/jobs?'))return {ok:true,json:async()=>({jobs:[],active:[],counts:{},total:0})};
+    return {ok:true,json:async()=>[]};
+  };
+  await player.bulkJobAction('cancel');
+  assert.deepEqual(Array.from(player.jobsSelected),['b']);assert.equal(player.jobsBulkResults.length,3);
+  assert.equal(player.jobsBusy,false);
+});
+
+test('bulk actions send 25-task chunks and preserve completion on a later network error', async () => {
+  const {player,context}=await setup();context.confirm=()=>true;
+  player.jobsSelected=Array.from({length:30},(_,i)=>String(i));let calls=0;
+  context.fetch=async (url,opt)=>{
+    assert.equal(url,'/api/jobs/bulk');calls++;
+    if(calls===2)throw new Error('disconnected');
+    const ids=JSON.parse(opt.body).ids;assert.equal(ids.length,25);
+    return {ok:true,json:async()=>({results:ids.map(id=>({id,success:true})),succeeded:25,skipped:0})};
+  };
+  await player.bulkJobAction('delete');
+  assert.equal(player.jobsSelected.length,5);assert.equal(player.jobsBulkResults.length,25);
+  assert.ok(player.jobsError.includes('disconnected'));assert.equal(player.jobsBusy,false);
 });
 
 test('AI diagnostics show reason, time and numeric usage without rendering reasoning text', async () => {

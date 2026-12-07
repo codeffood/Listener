@@ -12,12 +12,14 @@ from core.transcriber import transcribe
 from core.settings import load_settings
 from core.audio import sentence_clip
 from core.video import sentence_video
+from typing import Literal
 
 router = APIRouter(prefix="/api/files", tags=["files"])
 logger = logging.getLogger(__name__)
 
 # Global semaphore — only one transcription job runs at a time across all sources
-_transcribe_lock = threading.Semaphore(1)
+from core.execution import compute_pool
+_transcribe_lock = compute_pool
 
 # Tracks files for which a transcription background task has been submitted but not yet completed
 _active_transcriptions: set = set()
@@ -184,6 +186,7 @@ from pydantic import BaseModel
 
 class TranscribeRequest(BaseModel):
     split_by_punctuation: bool | None = None
+    execution_mode: Literal['local','remote','auto'] | None = None
 
 
 @router.get("/segment/{filename}/{segment_id}")
@@ -238,7 +241,7 @@ def transcribe_file(filename: str, background_tasks: BackgroundTasks, req: Trans
         return {"status": "cached", "segments": cached}
 
     from api.jobs import enqueue_one
-    result = enqueue_one({'type': 'local', 'name': safe_name}, req.split_by_punctuation)
+    result = enqueue_one({'type': 'local', 'name': safe_name}, req.split_by_punctuation, req.execution_mode)
     return {"status": "processing", **result}
 
 
@@ -308,10 +311,10 @@ def cleanup_cache():
 
 
 def _do_transcribe(audio_path: Path, split_by_punctuation: bool | None = None,
-                   settings_override=None, progress=lambda stage: None, raise_errors=False):
+                   settings_override=None, progress=lambda stage: None, raise_errors=False,lock_held=False):
     cache = _cache_path(audio_path)
     error_path = cache.with_suffix(".error")
-    _transcribe_lock.acquire()
+    if not lock_held:_transcribe_lock.acquire()
     try:
         progress('语音识别与完整句分割')
         settings = settings_override or load_settings()
@@ -342,5 +345,5 @@ def _do_transcribe(audio_path: Path, split_by_punctuation: bool | None = None,
         if raise_errors:
             raise
     finally:
-        _transcribe_lock.release()
+        if not lock_held:_transcribe_lock.release()
         _active_transcriptions.discard(str(audio_path))

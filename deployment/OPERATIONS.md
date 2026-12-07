@@ -1,5 +1,7 @@
 # Listener 运维与同步
 
+远端计算说明见项目根目录 `REMOTE.md`；109和44使用相同程序，各自使用独立Compose及数据路径。
+
 ## 当前部署
 
 |用途|109路径/名称|
@@ -9,14 +11,16 @@
 |Whisper模型缓存|`/data/app-cache/listener/huggingface` → `/root/.cache/huggingface`|
 |Compose|`/data/dev/Listener/docker-compose.yml`|
 |镜像选择|`/data/dev/Listener/.env` 的 `LISTENER_IMAGE`|
-|运行镜像|`listener:20261207-2`|
-|上一回退镜像|`listener:20261207-1`|
+|本次发布镜像|`listener:20261207-4`|
+|上一回退镜像|`listener:20261207-3`|
 |容器/Compose项目|`listener`|
 |访问|`http://192.168.100.109:19080`|
 
-本地维护目录 `C:\VSProjects\English\Listener\20261207`。
-GitHub `main`/`R720`保持代码一致，`mobile`历史分支不修改。44不是本次同步目标。
-本次只整理运行基线：程序功能与当前镜像一致，不重建镜像、不重启应用，不引入SaT/第4版。
+本地维护目录 `C:\VSProjects\English\Listener\20261207\Listener_Prod`。
+GitHub `main`/`R720`保持代码一致，`mobile`历史分支不修改。本次同步44和109，不引入SaT/第4版。
+44使用 `/srv/listener/program`、`/srv/listener/data`、`/srv/listener/cache/huggingface`；
+Compose `/srv/listener/compose.yaml`、镜像环境 `/srv/listener/.env`，容器 `listener-r720`。
+44本次镜像 `listener:20261207-2`，回退 `listener:20261207-1`，使用update-r720.py，不能运行109脚本。
 
 ## 同步的准确含义
 
@@ -46,7 +50,8 @@ GitHub `main`/`R720`保持代码一致，`mobile`历史分支不修改。44不�
 ## 回退
 
 每次部署备份目录 `/data/backups/listener-before-YYYYMMDD-N`，权限限制为管理员。
-代码部署不会迁移/重写生产数据，通常只需切回对应镜像及Compose配置。
+远端队列首次升级会增加state/next_attempt字段，部署工具验证原任务记录不变；
+其余生产文件逐项SHA256校验。回退前应评估任务数据库兼容性，不只看文件哈希。
 若新代码产生的数据不兼容，须先停止应用、备份当前数据并审查差异，
 不能盲目将旧data.tar.gz覆盖生产目录。NAS原媒体缓存不在重要备份内，可从原NAS重建。
 失败切换时工具恢复旧程序/配置并启动旧容器；新加文件的存在不等于旧代码会启用。
@@ -59,6 +64,6 @@ GitHub `main`/`R720`保持代码一致，`mobile`历史分支不修改。44不�
 
 ## 2026-12-07整理基线
 
-整理源：`C:\VSProjects\English\20261128\Listener-AI-Local`。
-已部署的功能整理后进入GitHub；旧复制基线、AI_TEST/LOCAL_TEST历史说明合并为README和本文件。
-功能不变化，普通分句仍第3版；已知“完整意群保护”旧版本提示对AI结果误判尚未修复。
+当前远端转录及批量操作由Listener_Remote验证后进入Listener_Prod。执行位置只在设置页保存，
+默认本机，任务提交时取快照；重试更新执行位置但保持原模型/分句参数，旧排队任务不改派。
+普通分句仍第3版；已知“完整意群保护”旧版本提示对AI结果误判尚未修复。

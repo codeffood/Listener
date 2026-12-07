@@ -12,6 +12,7 @@ function jobsUI() {
     _jobsLoading: false,
     _jobsSnapshot: '',
     _jobsDisposed: false,
+    jobsSelected: [], jobsSelecting: false, jobsBulkResults: [],
 
     async loadJobs() {
       if (this._jobsLoading) return;
@@ -30,7 +31,9 @@ function jobsUI() {
           return;
         }
         const active = {};
-        for (const job of report.active) active[job.type === 'local' ? job.name : job.path] = true;
+        for (const job of report.active) {
+          if(job.type==='local'||job.type==='nas')active[job.type === 'local' ? job.name : job.path] = true;
+        }
         this.transcribingFiles = active;
         const snapshot = JSON.stringify([report.active.map(j => [j.id, j.status]), report.counts]);
         if (this._jobsSnapshot && snapshot !== this._jobsSnapshot) await this.loadLibrary();
@@ -55,12 +58,12 @@ function jobsUI() {
       return this.loadJobs();
     },
 
-    get jobsActiveCount() { return (this.jobsReport.counts.queued || 0) + (this.jobsReport.counts.processing || 0); },
+    get jobsActiveCount() { return (this.jobsReport.counts.queued || 0) + (this.jobsReport.counts.processing || 0) + (this.jobsReport.counts.remote_wait||0); },
     get jobsPageCount() { return Math.max(1, Math.ceil(this.jobsReport.total / 25)); },
-    jobStatusLabel(status) { return { queued: '等待中', processing: '处理中', done: '成功', error: '失败', cancelled: '已取消' }[status] || status; },
+    jobStatusLabel(status) { return { queued: '等待中', processing: '处理中',remote_wait:'远端等待/连接中断', done: '成功', error: '失败', cancelled: '已取消' }[status] || status; },
     fileJobLabel(type, name, path, nasIdx) {
       const job = this.jobsReport.active.find(j => j.type === type && (type === 'local' ? j.name === name : j.path === path && Number(j.nas_idx) === Number(nasIdx)));
-      return job?.status === 'queued' ? '排队中…' : job?.status === 'processing' ? '分句中…' : '分句';
+      return job?.status === 'queued' ? '排队中…' : job?.status === 'processing' ? '分句中…' : job?.status === 'remote_wait' ? '远端等待…' : '分句';
     },
     jobElapsed(seconds) { return seconds < 60 ? `${Math.max(0, Math.floor(seconds))} 秒` : `${Math.floor(seconds / 60)} 分 ${Math.floor(seconds % 60)} 秒`; },
     jobTime(value) { return value ? new Date(value).toLocaleString() : '—'; },
@@ -75,11 +78,12 @@ function jobsUI() {
 
     async submitFolderTranscription() {
       if (this.jobsBusy) return;
+      const folder=this.libraryFolder,includeChildren=this.batchIncludeChildren;
       this.jobsBusy = true;
       this.jobsError = '';
       try {
         const response = await fetch('/api/jobs/folder', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ folder: this.libraryFolder, include_children: this.batchIncludeChildren }) });
+          body: JSON.stringify({ folder, include_children: includeChildren }) });
         if (!response.ok) throw new Error(await response.text());
         const result = await response.json();
         this.jobsNotice = `已加入 ${result.submitted} 个任务；${result.skipped} 个已有分句，${result.duplicates} 个已在队列。`;
@@ -116,6 +120,42 @@ function jobsUI() {
         await this.loadJobs();
       } catch (error) { this.jobsError = error.message; }
       finally { this.jobsBusy = false; }
+    },
+
+    toggleJobSelection(id) {
+      this.jobsSelected=this.jobsSelected.includes(id)?this.jobsSelected.filter(x=>x!==id):[...this.jobsSelected,id];
+    },
+    selectJobsPage() {
+      this.jobsSelected=[...new Set([...this.jobsSelected,...this.jobsReport.jobs.map(j=>j.id)])];
+    },
+    async selectAllJobs() {
+      if(this.jobsSelecting)return;
+      this.jobsSelecting=true;
+      try {
+        const r=await fetch('/api/jobs/selection?status='+this.jobsFilter);const d=await r.json();
+        if(!r.ok)throw new Error(d.detail||'选择失败');
+        this.jobsSelected=d.ids;
+      }catch(e){this.jobsError=e.message;}finally{this.jobsSelecting=false;}
+    },
+    async bulkJobAction(action) {
+      if(this.jobsBusy||!this.jobsSelected.length)return;
+      const ids=[...this.jobsSelected];
+      if(!confirm(`对选中 ${ids.length} 项执行批量${{cancel:'取消',delete:'删除',retry:'重试'}[action]}？处理中/远端状态未知的任务会跳过，不删除音频或分句。`))return;
+      this.jobsBusy=true;this.jobsError='';this.jobsBulkResults=[];
+      try {
+        // Limit each HTTP batch; a disconnected worker can require a timeout
+        // per task, so never send thousands in one browser request.
+        let succeeded=0,skipped=0;
+        for(let offset=0;offset<ids.length;offset+=25){
+          const r=await fetch('/api/jobs/bulk',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({action,ids:ids.slice(offset,offset+25)})});const d=await r.json();
+          if(!r.ok)throw new Error(d.detail||'批量操作失败；已完成的操作不会回滚，请查看结果');
+          this.jobsBulkResults=[...this.jobsBulkResults,...d.results];succeeded+=d.succeeded;skipped+=d.skipped;
+          const success=new Set(d.results.filter(x=>x.success).map(x=>x.id));this.jobsSelected=this.jobsSelected.filter(x=>!success.has(x));
+          this.jobsNotice=`已核对 ${Math.min(offset+25,ids.length)}/${ids.length} 项；成功 ${succeeded} 项；跳过/未确认 ${skipped} 项。`;
+        }
+        await this.loadJobs();
+      }catch(e){this.jobsError=e.message;}finally{this.jobsBusy=false;}
     },
 
     async clearJobHistory() {

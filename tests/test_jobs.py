@@ -197,6 +197,7 @@ class JobsApiTests(unittest.TestCase):
         self.stack.enter_context(patch('api.files.UPLOAD_DIR', self.uploads))
         self.stack.enter_context(patch('api.webdav.NAS_CACHE_DIR', self.cache))
         self.stack.enter_context(patch('api.webdav._get_nas', return_value={'name': 'Test', 'url': 'http://test.invalid', 'username': 'user', 'password': 'secret-password'}))
+        self.stack.enter_context(patch('core.execution.CONFIG_PATH', self.root/'execution-config.json'))
         self.client = TestClient(app)
 
     def test_folder_batch_skips_cached_and_archived_and_optionally_includes_children(self):
@@ -229,6 +230,43 @@ class JobsApiTests(unittest.TestCase):
         identifier = response.json()['job_ids'][0]
         self.assertEqual(self.client.post(f'/api/jobs/{identifier}/cancel').status_code, 200)
         self.assertEqual(self.client.delete('/api/files/transcribe/a.wav/clear').status_code, 200)
+
+    def test_new_submissions_read_latest_saved_execution_and_do_not_change_queued_snapshot(self):
+        from core.execution import DEFAULTS, save_config
+        response = self.client.post('/api/files/transcribe/a.wav', json={})
+        first = response.json()['job_ids'][0]
+        self.assertEqual(json.loads(self.queue.get(first)['options'])['execution']['mode'], 'local')
+        save_config({**DEFAULTS, 'remote_host':'192.168.100.44','default_mode':'remote'})
+        second = self.client.post('/api/webdav/nas/transcribe',json={'nas_idx':0,'path':'/n.mp3'}).json()['job_ids'][0]
+        options = json.loads(self.queue.get(second)['options'])
+        self.assertEqual(options['execution']['mode'],'remote')
+        self.assertEqual(options['execution']['url'],'http://192.168.100.44:19080')
+        save_config({**DEFAULTS,'remote_host':'192.168.100.44','default_mode':'auto'})
+        folder = self.client.post('/api/jobs/folder',json={'folder':'BBC','include_children':True}).json()
+        fresh = [jid for jid in folder['job_ids'] if jid not in (first,second)]
+        self.assertEqual(len(fresh),1)
+        self.assertEqual(json.loads(self.queue.get(fresh[0])['options'])['execution']['mode'],'auto')
+        self.assertEqual(json.loads(self.queue.get(first)['options'])['execution']['mode'],'local')
+        self.assertEqual(json.loads(self.queue.get(second)['options'])['execution']['mode'],'remote')
+
+    def test_retries_use_current_setting_retain_recognition_and_preserve_old_task(self):
+        from core.execution import DEFAULTS, save_config
+        first = self.client.post('/api/files/transcribe/a.wav',json={}).json()['job_ids'][0]
+        original = json.loads(self.queue.get(first)['options'])
+        self.queue.cancel(first)
+        save_config({**DEFAULTS,'remote_host':'192.168.100.44','default_mode':'remote'})
+        retried = self.client.post('/api/jobs/'+first+'/retry').json()['job_ids'][0]
+        options = json.loads(self.queue.get(retried)['options'])
+        self.assertEqual(options['execution']['mode'],'remote')
+        self.assertEqual({k:v for k,v in options.items() if k!='execution'},
+                         {k:v for k,v in original.items() if k!='execution'})
+        self.assertEqual(json.loads(self.queue.get(first)['options']),original)
+        self.queue.cancel(retried)
+        save_config({**DEFAULTS,'default_mode':'local'})
+        result = self.client.post('/api/jobs/bulk',json={'action':'retry','ids':[retried]}).json()
+        self.assertEqual(result['succeeded'],1,result)
+        new_id = result['results'][0]['result']['job_ids'][0]
+        self.assertEqual(json.loads(self.queue.get(new_id)['options'])['execution']['mode'],'local')
 
     def test_transcription_adapter_reuses_cache_and_preserves_saved_options(self):
         from api.jobs import run_transcription, transcription_options

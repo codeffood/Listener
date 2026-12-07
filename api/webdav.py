@@ -5,6 +5,7 @@ import logging
 import hashlib
 import threading
 from pathlib import Path
+from typing import Literal
 from fastapi import APIRouter, HTTPException, Request, BackgroundTasks, Query
 from fastapi.responses import StreamingResponse, Response
 from pydantic import BaseModel
@@ -110,6 +111,7 @@ class NasFileRequest(BaseModel):
     nas_idx: int
     path: str
     split_by_punctuation: bool | None = None
+    execution_mode: Literal['local','remote','auto'] | None = None
 
 
 @router.get("/nas/segment")
@@ -251,7 +253,7 @@ def nas_transcribe(req: NasFileRequest, background_tasks: BackgroundTasks):
 
     from api.jobs import enqueue_one
     result = enqueue_one({'type': 'nas', 'nas_idx': req.nas_idx, 'path': req.path,
-                          'name': Path(req.path).name, 'nas_name': nas.get('name', '')}, req.split_by_punctuation)
+                          'name': Path(req.path).name, 'nas_name': nas.get('name', '')}, req.split_by_punctuation, req.execution_mode)
     return {"status": "processing", **result}
 
 
@@ -284,12 +286,12 @@ def nas_transcribe_status(req: NasFileRequest):
 
 
 def _do_nas_transcribe(nas: dict, remote_path: str, cache: Path, job_key: tuple, split_by_punctuation: bool | None = None,
-                       settings_override=None, progress=lambda stage: None, raise_errors=False):
+                       settings_override=None, progress=lambda stage: None, raise_errors=False,lock_held=False):
     url, user, pw = nas["url"], nas["username"], nas["password"]
     tmp_path = None
     tmp_srt = None
     logger.info(f"NAS 转录开始: {remote_path}")
-    _transcribe_lock.acquire()
+    if not lock_held:_transcribe_lock.acquire()
     try:
         progress('下载 NAS 音频')
         audio_bytes = wdav.download_bytes(url, user, pw, remote_path)
@@ -350,7 +352,7 @@ def _do_nas_transcribe(nas: dict, remote_path: str, cache: Path, job_key: tuple,
         if raise_errors:
             raise
     finally:
-        _transcribe_lock.release()
+        if not lock_held:_transcribe_lock.release()
         for p in [tmp_path, tmp_srt]:
             if p:
                 try:

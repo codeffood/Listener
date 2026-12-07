@@ -703,6 +703,30 @@
     <!-- 设置 Tab -->
     <div x-show="tab==='settings'" class="space-y-5">
 
+      <section class="bg-gray-800 rounded-xl p-4 space-y-3" aria-label="转录执行设置">
+        <h2 class="font-semibold text-sm">转录执行位置 / 计算服务</h2>
+        <p class="text-xs text-gray-400">接口免认证，仅限可信内网，勿映射公网。分句、重新分句和重试统一使用这里保存的执行方式，默认本机，不再逐次弹窗。NAS由执行端直接读取，两台配置及顺序必须一致。收到远端任务不再转发。</p>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          <label>本节点名称<input x-model="executionConfig.node_name" aria-label="本节点名称" class="block w-full bg-gray-700 rounded p-2 mt-1" /></label>
+          <label>远端名称<input x-model="executionConfig.remote_name" aria-label="远端名称" class="block w-full bg-gray-700 rounded p-2 mt-1" /></label>
+          <label>远端IP / 域名<input x-model="executionConfig.remote_host" aria-label="远端IP或域名" placeholder="192.168.100.44" class="block w-full bg-gray-700 rounded p-2 mt-1" /></label>
+          <label>远端端口<input type="number" min="1" max="65535" x-model.number="executionConfig.remote_port" aria-label="远端端口" class="block w-full bg-gray-700 rounded p-2 mt-1" /></label>
+          <label>协议<select x-model="executionConfig.remote_scheme" aria-label="远端协议" class="block w-full bg-gray-700 rounded p-2 mt-1"><option value="http">HTTP</option><option value="https">HTTPS</option></select></label>
+          <label>分句执行方式（默认本机）<select x-model="executionConfig.default_mode" aria-label="分句执行方式" class="block w-full bg-gray-700 rounded p-2 mt-1"><option value="local">本机</option><option value="remote">远端</option><option value="auto">自动（派发前回退）</option></select></label>
+          <label>计算并发数<input type="number" min="1" max="8" x-model.number="executionConfig.workers" aria-label="计算并发数" class="block w-full bg-gray-700 rounded p-2 mt-1" /></label>
+          <label>每任务CPU线程<input type="number" min="1" max="40" x-model.number="executionConfig.cpu_threads" aria-label="每任务CPU线程" class="block w-full bg-gray-700 rounded p-2 mt-1" /></label>
+          <label>队列容量<input type="number" min="1" max="1000" x-model.number="executionConfig.max_pending" aria-label="计算队列容量" class="block w-full bg-gray-700 rounded p-2 mt-1" /></label>
+          <label>媒体上限（MB）<input type="number" min="16" max="4096" x-model.number="executionConfig.max_media_mb" aria-label="媒体上限MB" class="block w-full bg-gray-700 rounded p-2 mt-1" /></label>
+          <label>结果保留（小时）<input type="number" min="1" max="168" x-model.number="executionConfig.retention_hours" aria-label="计算结果保留小时" class="block w-full bg-gray-700 rounded p-2 mt-1" /></label>
+        </div>
+        <label class="text-xs flex gap-2"><input type="checkbox" x-model="executionConfig.receive_enabled" /> 允许其他Listener提交计算任务（免授权）</label>
+        <p class="text-xs text-gray-400">点击「保存执行设置」才生效，所有浏览器共用。只影响新提交或重试的任务，已排队/已派发任务保持原执行位置。模型和分句参数重试时仍沿用原任务。</p>
+        <p class="text-xs text-amber-300">建议109计算并发1；R720先2、每任务4–8线程，确认内存后再增加。40个vCPU不代表可同时运行40个模型。计算资源/容量需空闲时修改；改远端地址只影响新任务，不迁移已派发任务。</p>
+        <p x-show="executionError" x-text="executionError" role="alert" class="text-xs text-red-400"></p>
+        <p x-show="executionMessage" x-text="executionMessage" role="status" class="text-xs text-green-300"></p>
+        <div class="flex gap-3"><button @click="saveExecutionConfig()" :disabled="executionBusy" class="bg-blue-700 rounded px-3 py-2 text-sm">保存执行设置</button><button @click="saveExecutionConfig(true)" :disabled="executionBusy" class="bg-gray-700 rounded px-3 py-2 text-sm">测试远端连接</button></div>
+      </section>
+
       <section class="bg-gray-800 rounded-xl p-4 space-y-3" aria-label="DeepSeek API 设置">
         <h2 class="text-sm font-semibold">DeepSeek AI 语义分句</h2>
         <p class="text-xs text-gray-400">仅在点击「AI 校验分句」并确认后发送转录文字和时间信息，可能产生费用；不发送原媒体或 NAS 凭据。API Key 独立保存在服务端，空白表示保留，不回显。无账号认证，仅限可信内网；HTTP 不加密传输 Key，请勿对公网开放。</p>
@@ -887,26 +911,35 @@
         <button @click="jobsReportOpen=false" class="px-3 py-2" aria-label="关闭分句报表">✕</button>
       </header>
       <div class="p-4 overflow-y-auto">
-        <p class="text-xs text-gray-500 mb-3">服务器逐个排队处理，关闭页面仍继续。服务重启后等待任务恢复；已分句文件自动跳过。处理中显示阶段与耗时，不显示虚假的百分比。</p>
+        <p class="text-xs text-gray-500 mb-3">任务在本机或远端按配置执行，关闭页面仍继续。远端连接中断保留任务编号，不静默在本机重跑。批量操作按执行时状态核对，处理中任务不强制取消；删除不删除音频和分句。</p>
         <div class="flex flex-wrap gap-2 mb-3">
-          <template x-for="status in ['all','queued','processing','done','error','cancelled']" :key="status">
+            <template x-for="status in ['all','queued','processing','remote_wait','done','error','cancelled']" :key="status">
             <button @click="setJobsFilter(status)" :class="jobsFilter===status ? 'bg-blue-800' : 'bg-gray-800'" class="text-xs rounded px-3 py-2"
               x-text="(status==='all' ? '全部' : jobStatusLabel(status)) + ' ' + (status==='all' ? Object.values(jobsReport.counts).reduce((a,b)=>a+b,0) : jobsReport.counts[status] || 0)"></button>
           </template>
         </div>
         <p x-show="jobsNotice" x-text="jobsNotice" class="text-sm text-blue-300 mb-2"></p>
+        <div class="flex flex-wrap gap-2 text-xs mb-3">
+          <button @click="selectJobsPage()" class="bg-gray-700 px-3 py-2 rounded">选择本页</button>
+          <button @click="selectAllJobs()" :disabled="jobsSelecting" class="bg-gray-700 px-3 py-2 rounded">全选筛选结果</button>
+          <button @click="jobsSelected=[]" class="bg-gray-700 px-3 py-2 rounded">全取消选择</button>
+          <span x-text="'已选 '+jobsSelected.length+' 项'" class="p-2"></span>
+          <template x-for="action in ['cancel','delete','retry']" :key="action"><button @click="bulkJobAction(action)" :disabled="jobsBusy||!jobsSelected.length" class="bg-blue-800 px-3 py-2 rounded disabled:opacity-30" x-text="'批量'+({cancel:'取消',delete:'删除',retry:'重试'}[action])"></button></template>
+        </div>
+        <details x-show="jobsBulkResults.some(r=>!r.success)" class="text-xs text-amber-300 mb-3"><summary>查看跳过或未确认的任务</summary><template x-for="r in jobsBulkResults.filter(r=>!r.success)" :key="r.id"><p x-text="(r.name||r.id)+'：'+r.reason"></p></template></details>
         <p x-show="jobsError" x-text="jobsError" role="alert" class="text-sm text-red-400 mb-2"></p>
         <div class="overflow-x-auto">
           <table class="jobs-table w-full text-xs text-left">
-            <thead class="text-gray-500"><tr><th>文件 / 分类</th><th>状态 / 队列</th><th>阶段 / 结果</th><th>时间 / 耗时</th><th>操作</th></tr></thead>
+            <thead class="text-gray-500"><tr><th>选择</th><th>文件 / 分类</th><th>状态 / 队列</th><th>阶段 / 结果</th><th>时间 / 耗时</th><th>操作</th></tr></thead>
             <tbody>
               <template x-for="job in jobsReport.jobs" :key="job.id">
                 <tr :data-job-id="job.id">
+                  <td><label class="library-checkbox-hit"><input type="checkbox" :checked="jobsSelected.includes(job.id)" @change="toggleJobSelection(job.id)" :aria-label="'选择任务 '+job.name" /></label></td>
                   <td><p x-text="job.name" class="font-medium"></p><p x-text="(job.type==='nas' ? job.nas_name || 'NAS' : '本地') + ' · ' + (job.library_folder || '未分组')" class="text-gray-500 mt-1"></p></td>
-                  <td><span :class="job.status==='error' ? 'text-red-400' : job.status==='done' ? 'text-green-400' : 'text-blue-300'" x-text="jobStatusLabel(job.status)"></span><p x-show="job.position" x-text="`等待第 ${job.position} 位`" class="text-gray-500 mt-1"></p></td>
+                  <td><span :class="job.status==='error' ? 'text-red-400' : job.status==='done' ? 'text-green-400' : 'text-blue-300'" x-text="jobStatusLabel(job.status)"></span><p x-show="job.position" x-text="`等待第 ${job.position} 位`" class="text-gray-500 mt-1"></p><p class="text-gray-400 mt-1" x-text="executionLabel(job)"></p></td>
                   <td><p x-text="job.stage"></p><p x-show="job.status==='done'" x-text="`${job.sentence_count} 句`" class="text-gray-500 mt-1"></p><details x-show="job.message"><summary class="text-red-400 cursor-pointer">错误详情</summary><p x-text="job.message" class="text-red-300 whitespace-pre-wrap max-w-sm mt-2"></p></details></td>
                   <td><p x-text="jobTime(job.submitted)"></p><p x-show="job.started" x-text="'开始：' + jobTime(job.started)" class="text-gray-500 mt-1"></p><p x-show="job.finished" x-text="'结束：' + jobTime(job.finished)" class="text-gray-500 mt-1"></p><p x-text="jobElapsed(job.elapsed)" class="text-gray-500 mt-1"></p></td>
-                  <td><button x-show="job.status==='queued'" @click="jobAction(job,'cancel')" :disabled="jobsBusy" class="text-gray-300 px-2 py-2">取消</button><button x-show="job.status==='error' || job.status==='cancelled'" @click="jobAction(job,'retry')" :disabled="jobsBusy" class="text-blue-300 px-2 py-2">重试</button><button @click="deleteJob(job)" :disabled="jobsBusy || job.status==='processing'" :title="job.status==='processing' ? '正在处理，完成后可删除' : '仅删除任务，不删除音频和分句'" :aria-label="'删除任务 ' + job.name" class="text-red-400 px-2 py-2 disabled:opacity-30">删除</button></td>
+                  <td><button x-show="job.status==='queued' || job.status==='remote_wait'" @click="jobAction(job,'cancel')" :disabled="jobsBusy" class="text-gray-300 px-2 py-2">取消</button><button x-show="(job.status==='error' || job.status==='cancelled') && job.type!=='compute'" @click="jobAction(job,'retry')" :disabled="jobsBusy" class="text-blue-300 px-2 py-2">重试</button><button @click="deleteJob(job)" :disabled="jobsBusy || job.status==='processing'" :title="job.status==='processing' ? '正在处理，完成后可删除' : '仅删除任务，不删除音频和分句'" :aria-label="'删除任务 ' + job.name" class="text-red-400 px-2 py-2 disabled:opacity-30">删除</button></td>
                 </tr>
               </template>
             </tbody>
@@ -1073,7 +1106,8 @@
     </section>
   </div>
   <script src="/static/library-ui.js"></script>
-  <script src="/static/jobs-ui.js"></script>
+   <script src="/static/jobs-ui.js"></script>
+   <script src="/static/execution-ui.js"></script>
   <script src="/static/normal-progress.js"></script>
   <script src="/static/intensive.js"></script>
 <div x-show="aiOpen" x-cloak class="text-editor-backdrop" @keydown.escape.stop="closeAIReview()">
