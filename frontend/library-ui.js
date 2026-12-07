@@ -203,6 +203,24 @@ function libraryUI() {
         ? this.selectedFiles.filter(key => !keys.includes(key)) : [...new Set([...this.selectedFiles, ...keys])];
     },
 
+    get allFolderFilesSelected() {
+      const items = this.visibleLibraryItems;
+      const selected = new Set(this.selectedFiles);
+      return items.length > 0 && items.every(item => selected.has(this.fileKey(item)));
+    },
+
+    selectAllFolderFiles() {
+      if (this.libraryBusy) return;
+      // All matching files in this direct folder, not just its current page.
+      // Replace the selection so hidden files from other scopes cannot move.
+      this.selectedFiles = [...new Set(this.visibleLibraryItems.map(item => this.fileKey(item)))];
+    },
+
+    clearFileSelection() {
+      if (this.libraryBusy) return;
+      this.selectedFiles = [];
+    },
+
     async libraryRequest(url, method, body) {
       this.libraryError = '';
       const response = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });

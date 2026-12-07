@@ -71,7 +71,7 @@ def main():
                     page.wait_for_function('Alpine.$data(document.body).segments.length===2')
                     page.get_by_role('button', name='🎧 精听', exact=True).click()
                     panel = page.locator('.intensive-panel')
-                    assert panel.is_visible()
+                    panel.wait_for(state='visible')
                     assert panel.get_by_text("I'm learning English every day.", exact=True).is_visible() is False
                     assert not page.locator('[data-seg-idx="0"]').is_visible()
                     page.get_by_label('精听播放或暂停', exact=True).click()

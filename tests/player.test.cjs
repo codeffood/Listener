@@ -28,17 +28,19 @@ class FakeAudio {
   play() { this.paused = false; this.ended = false; this.plays++; return Promise.resolve(); }
   load() { this.currentTime = 0; this.ended = false; }
   removeAttribute(name) { if (name === 'src') this.src = ''; }
+  focus() {}
 }
 
 async function setup(storage = new Map()) {
   const audio = new FakeAudio();
+  const video = new FakeAudio();
   const timers = new Map();
   let timerId = 0;
   const urls = [];
   const calls = [];
   const context = vm.createContext({
     localStorage: { getItem: key => storage.get(key) || null, setItem: (key, value) => storage.set(key, value) },
-    document: { getElementById: () => audio, createElement: () => new FakeAudio(), querySelector: () => null },
+    document: { getElementById: id => id === 'video-clip-player' ? video : audio, createElement: () => new FakeAudio(), querySelector: () => null },
     navigator: {},
     AbortController,
     URL: { createObjectURL: () => `blob:clip-${urls.push('created')}`, revokeObjectURL: url => urls.push(url) },
@@ -60,6 +62,8 @@ async function setup(storage = new Map()) {
   vm.runInContext(readFileSync(join(__dirname, '..', 'frontend', 'jobs-ui.js'), 'utf8'), context);
   vm.runInContext(readFileSync(join(__dirname, '..', 'frontend', 'normal-progress.js'), 'utf8'), context);
   vm.runInContext(readFileSync(join(__dirname, '..', 'frontend', 'intensive.js'), 'utf8'), context);
+  vm.runInContext(readFileSync(join(__dirname, '..', 'frontend', 'text-editor.js'), 'utf8'), context);
+  vm.runInContext(readFileSync(join(__dirname, '..', 'frontend', 'ai-review.js'), 'utf8'), context);
   vm.runInContext(readFileSync(join(__dirname, '..', 'frontend', 'player.js'), 'utf8'), context);
   const player = context.app();
   player.$nextTick = handler => handler();
@@ -73,11 +77,443 @@ async function setup(storage = new Map()) {
   return { player, context, audio, timers, calls, urls };
 }
 
+test('AI settings key uses isolated endpoint, never normal settings, and clears draft', async () => {
+  const { player, context } = await setup();
+  player.aiConfig = { base_url: 'https://api.deepseek.com', model: 'chosen', timeout: 300,
+    thinking: 'enabled', reasoning_effort: 'low', max_tokens: 32768, has_api_key: false };
+  player.aiKeyDraft = 'secret-test';
+  let sent;
+  context.fetch = async (url, options) => {
+    assert.equal(url, '/api/ai/config'); sent = JSON.parse(options.body);
+    return { ok: true, json: async () => ({ base_url: sent.base_url, model: sent.model, timeout: sent.timeout, has_api_key: true }) };
+  };
+  await player.saveAIConfig();
+  assert.equal(sent.api_key, 'secret-test');
+  assert.equal(sent.thinking, 'enabled');
+  assert.equal(sent.reasoning_effort, 'low');
+  assert.equal(sent.max_tokens, 32768);
+  assert.equal(sent.timeout, 300);
+  assert.equal(player.aiKeyDraft, '');
+  assert.equal(player.aiConfig.has_api_key, true);
+  assert.equal(player.settings.api_key, undefined);
+  assert.ok(!JSON.stringify(player.aiConfig).includes('secret-test'));
+});
+
+test('AI diagnostics show reason, time and numeric usage without rendering reasoning text', async () => {
+  const { player } = await setup();
+  player.aiPreview = { status: 'error', diagnostics: { thinking: 'enabled', reasoning_effort: 'low',
+    max_tokens: 32768, finish_reason: 'length', elapsed_seconds: 12.5,
+    prompt_tokens: 100, completion_tokens: 32768, reasoning_tokens: 32000,
+    reasoning_content: 'private reasoning should never render' } };
+  const summary = player.aiDiagnosticSummary();
+  for (const value of ['低', '32768', 'length', '12.5', '100', '32000']) assert.ok(summary.includes(value));
+  assert.ok(!summary.includes('private reasoning'));
+  player.aiPreview = { diagnostics: { thinking: 'disabled', http_status: 503, elapsed_seconds: 0 } };
+  assert.ok(player.aiDiagnosticSummary().includes('关闭'));
+  assert.ok(player.aiDiagnosticSummary().includes('503'));
+  player.aiPreview = null;
+  assert.equal(player.aiDiagnosticSummary(), '');
+});
+
+test('AI disabled mode still saves budget and retains selected effort for later enabling', async () => {
+  const { player, context } = await setup();
+  player.aiConfig = { base_url: 'https://api.deepseek.com', model: 'deepseek-flash', timeout: '300',
+    thinking: 'disabled', reasoning_effort: 'high', max_tokens: '16384' };
+  context.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    assert.equal(body.thinking, 'disabled'); assert.equal(body.reasoning_effort, 'high');
+    assert.equal(body.timeout, 300); assert.equal(body.max_tokens, 16384);
+    return { ok: true, json: async () => ({ ...body, api_key: undefined, clear_api_key: undefined, has_api_key: true }) };
+  };
+  await player.saveAIConfig();
+  assert.equal(player.aiConfig.max_tokens, 16384);
+  assert.equal(player.aiConfig.thinking, 'disabled');
+});
+
+test('AI preview never changes current sentences until explicit apply and clears stale clips', async () => {
+  const { player, context } = await setup();
+  const old = player.segments;
+  const merged = [{ id: 0, start: 1, end: 5, text: 'Merged complete sentence.' }];
+  const requests = [];
+  context.confirm = () => true;
+  context.fetch = async (url, options) => {
+    requests.push({url,options});
+    if (url === '/api/ai/history') return { ok: true, json: async () => ({available:false}) };
+    if (url === '/api/ai/reviews') return { ok:true,json:async()=>({id:'review',status:'processing'}) };
+    if (url === '/api/ai/reviews/review') return { ok:true,json:async()=>({id:'review',status:'ready',candidate:merged}) };
+    if (url === '/api/ai/apply') return { ok:true,json:async()=>({segments:merged}) };
+    return {ok:true,json:async()=>[]};
+  };
+  await player.openAIReview();
+  await player.startAIReview();
+  assert.equal(player.segments,old);
+  assert.equal(player.aiPreview.status,'ready');
+  player._clipUrls.old='blob:old'; player.clozeTokens=[{answer:'old'}];
+  await player.applyAIReview();
+  assert.equal(player.segments,merged);
+  assert.equal(player.clozeTokens.length,0);
+  assert.equal(Object.keys(player._clipUrls).length,0);
+  assert.equal(player.aiOpen,true);
+  assert.equal(player.aiPreview.save_state,'saved');
+  assert.ok(player.aiMessage.includes('保存成功'));
+  assert.equal(player.playing,false);
+  assert.equal(JSON.parse(requests.find(r=>r.url==='/api/ai/apply').options.body).review_id,'review');
+});
+
+test('AI comparison locates original numbering and warnings without touching playback or making requests', async () => {
+  const { player, context } = await setup();
+  const original = player.segments;
+  let selectedElement;
+  context.document.getElementById = id => ({ scrollIntoView: () => { selectedElement = id; } });
+  context.fetch = () => { throw new Error('Locating a preview must not call API'); };
+  player.aiPreview = { presentation: { rows: [
+    { id: 0, kind: 'unchanged', before: [{number: 13}], candidate: [{number: 17}] },
+    { id: 1, kind: 'resegment', before: [{number: 14},{number: 15}], candidate: [{number: 18},{number: 19}] },
+  ] } };
+  assert.equal(player.aiComparisonRows.length, 1);
+  player.aiLocateNumber = '14'; player.locateAIOriginal();
+  assert.equal(player.aiSelectedRow, 1);
+  assert.equal(selectedElement, 'ai-comparison-1');
+  assert.equal(player.aiOnlyChanges, true);
+  assert.equal(player.aiNumbers([{number:14},{number:15}]), '14–15');
+  assert.equal(player.aiPreciseTime(303.77), '5:03.77');
+  assert.equal(player.aiPreciseTime(59.999), '1:00.00');
+  player.focusAIComparison(0);
+  assert.equal(player.aiOnlyChanges, false);
+  assert.equal(player.aiComparisonRows.length, 2);
+  player.aiLocateNumber = '10000'; player.locateAIOriginal();
+  assert.ok(player.aiLocateError);
+  assert.equal(player.segments, original);
+});
+
+test('AI merge preview uses revision, leaves formal text unchanged and requires explicit apply', async () => {
+  const {player,context}=await setup();
+  context.fetch=async()=>({ok:true,json:async()=>({available:false})});
+  await player.openAIReview();
+  const original=player.segments;
+  player.aiPreview={id:'review',status:'ready',save_state:'pending',revision:2,candidate:[{text:'first'},{text:'second'}]};
+  context.fetch=async(url,options)=>{
+    assert.equal(url,'/api/ai/preview/edit');
+    const body=JSON.parse(options.body);
+    assert.equal(body.expected_revision,2);assert.equal(body.action,'merge');assert.equal(body.segment_id,0);
+    return {ok:true,json:async()=>({id:'review',status:'ready',save_state:'pending',revision:3,candidate:[{text:'first second'}]})};
+  };
+  await player.editAIPreview('merge',1);
+  assert.equal(player.segments,original);assert.equal(player.aiPreview.revision,3);
+  assert.ok(player.aiMessage.includes('尚未保存'));assert.equal(player.aiPending,true);
+  player.aiPreview.save_state='stale';assert.equal(player.aiPending,false);
+  context.fetch=()=>{throw new Error('Stale preview must not be submitted');};
+  await player.editAIPreview('merge',1);
+});
+
+test('AI preview audio cannot play stale response after close and revokes successful clips', async () => {
+  const {player,context}=await setup();
+  context.fetch=async()=>({ok:true,json:async()=>({available:false})});await player.openAIReview();
+  player.aiPreview={id:'review',status:'ready',save_state:'pending',revision:0,candidate:[{text:'sentence'}]};
+  let resolve;
+  context.fetch=()=>new Promise(done=>{resolve=done;});
+  const pending=player.playAIPreview(1);player.closeAIReview();
+  resolve({ok:true,blob:async()=>({})});await pending;
+  assert.equal(player._aiAudioUrl,null);assert.equal(player.aiAudioSegment,-1);
+});
+
+test('AI preview cancellation, stale polling and conflicts never overwrite another file', async () => {
+  const {player,context}=await setup();
+  context.fetch=async()=>({ok:true,json:async()=>({available:false})});
+  await player.openAIReview();
+  context.confirm=()=>false;
+  context.fetch=()=>{throw new Error('Cancelled call must not be sent');};
+  await player.startAIReview();
+  assert.equal(player.aiBusy,false);
+  const old=player.segments, token=player._aiToken;
+  let resolve;
+  context.fetch=()=>new Promise(r=>resolve=r);
+  const pending=player.pollAIReview('id',token);
+  player.closeAIReview();player.currentFile='other.mp3';
+  resolve({ok:true,json:async()=>({status:'ready',candidate:[]})});
+  await pending;
+  assert.equal(player.aiPreview,null);
+  assert.equal(player.segments,old);
+});
+
+test('file title location follows exact media identity and live folder metadata', async () => {
+  const { player } = await setup();
+  player.libraryItems = [
+    { type: 'local', name: 'episode.mp3', library_folder: 'Local/2026' },
+    { type: 'nas', nas_idx: 0, path: '/BBC/episode.mp3', library_folder: 'BBC/Audio' },
+    { type: 'nas', nas_idx: 0, path: '/BBC/episode.video.mp4', library_folder: 'BBC/Video' },
+    { type: 'nas', nas_idx: 1, path: '/BBC/episode.mp3', library_folder: 'Other NAS' },
+  ];
+  player.currentFile = 'episode.mp3';
+  assert.equal(player.currentFileLocation, 'episode.mp3\n文件夹：Local › 2026');
+  player._currentNasIdx = '0'; player._currentNasPath = '/BBC/episode.mp3';
+  assert.equal(player.currentFileLocation, 'episode.mp3\n文件夹：BBC › Audio');
+  player._currentNasIdx = 1;
+  assert.equal(player.currentFileLocation, 'episode.mp3\n文件夹：Other NAS');
+  player._currentNasIdx = 0; player._currentNasPath = '/BBC/episode.video.mp4';
+  player.currentFile = 'episode.video.mp4';
+  assert.equal(player.currentFileLocation, 'episode.video.mp4\n文件夹：BBC › Video');
+  player.libraryItems[2].library_folder = 'Learning/New';
+  assert.ok(player.currentFileLocation.endsWith('Learning › New'));
+  player.libraryItems[2].library_folder = '';
+  assert.ok(player.currentFileLocation.endsWith('全部文件（待整理）'));
+  player._currentNasPath = '/Different/episode.video.mp4';
+  assert.ok(player.currentFileLocation.endsWith('未加入文件库（NAS 试听）'));
+  player.currentFile = '';
+  assert.equal(player.currentFileLocation, '');
+});
+
+test('file title shows archive location, not another entry with the same basename', async () => {
+  const { player } = await setup();
+  player.currentFile = 'lesson.mp3'; player._currentNasIdx = 0; player._currentNasPath = '/one/lesson.mp3';
+  player.libraryItems = [{ type: 'nas', nas_idx: 0, path: '/two/lesson.mp3', library_folder: 'Wrong' }];
+  player.archiveItems = [{ type: 'nas', nas_idx: 0, path: '/one/lesson.mp3', archived: true,
+    archive_folder: 'Done/2026', library_folder: 'BBC/Audio' }];
+  assert.equal(player.currentFileLocation, 'lesson.mp3\n文件夹：归档库 › Done › 2026\n原分类：BBC › Audio');
+  player._currentNasIdx = null;
+  assert.equal(player.currentFileLocation, 'lesson.mp3\n文件夹：未加入文件库');
+});
+
+test('NAS membership and transcription distinguish extension, full path, NAS and archive', async () => {
+  const { player } = await setup();
+  player.libraryItems = [
+    { type: 'nas', nas_idx: 0, path: '/BBC/lesson.video.mp4', transcribed: true },
+    { type: 'nas', nas_idx: 1, path: '/BBC/lesson.mp3', transcribed: true },
+    { type: 'nas', nas_idx: 0, path: '/BBC/archived.mp3', archived: true, transcribed: true },
+  ];
+  assert.equal(player.nasIsInLibrary('0', '/BBC/lesson.video.mp4'), true);
+  assert.equal(player.nasIsInLibrary(0, '/BBC/lesson.mp3'), false);
+  assert.equal(player.nasIsTranscribed(0, '/BBC/lesson.mp3'), false);
+  assert.equal(player.nasIsInLibrary(1, '/BBC/lesson.mp3'), true);
+  assert.equal(player.nasIsInLibrary(0, '/Other/lesson.video.mp4'), false);
+  assert.equal(player.nasIsInLibrary(0, '/BBC/archived.mp3'), false);
+  player.archiveItems = [{ type: 'nas', nas_idx: '0', path: '/BBC/archived.mp3' }];
+  assert.equal(player.nasIsArchived(0, '/BBC/archived.mp3'), true);
+  assert.equal(player.nasIsArchived(1, '/BBC/archived.mp3'), false);
+});
+
+test('NAS preview never adds or transcribes sibling media and keeps source selection exact', async () => {
+  const { player, calls } = await setup();
+  player.settings.nas_list = [{ name: 'Test', url: 'http://nas.invalid', username: 'test' }];
+  player.libraryItems = [{ type: 'nas', nas_idx: 0, path: '/BBC/lesson.video.mp4' }];
+  calls.length = 0;
+  await player.openNasFile(0, '/BBC/lesson.mp3');
+  assert.equal(player.currentFile, 'lesson.mp3');
+  assert.equal(player.isVideoFile, false);
+  assert.equal(player.nasIsInLibrary(0, '/BBC/lesson.mp3'), false);
+  assert.ok(player._audio.src.includes(encodeURIComponent('/BBC/lesson.mp3')));
+  await player.openNasFile(0, '/BBC/lesson.video.mp4');
+  assert.equal(player.isVideoFile, true);
+  assert.ok(player._audio.src.includes(encodeURIComponent('/BBC/lesson.video.mp4')));
+  assert.equal(player.libraryItems.length, 1);
+  assert.ok(!calls.some(call => call.url === '/api/library/nas' || call.url === '/api/webdav/nas/transcribe'));
+});
+
+test('NAS transcription confirms only the selected missing file; cancel makes no requests', async () => {
+  const { player, context } = await setup();
+  player.libraryItems = [{ type: 'nas', nas_idx: 0, path: '/BBC/lesson.video.mp4' }];
+  const confirmations = [], added = [], submitted = [];
+  context.confirm = message => { confirmations.push(message); return false; };
+  player.addNasToLibrary = async (index, path) => { added.push([index, path]); return true; };
+  player.submitTranscription = async item => submitted.push(item);
+  await player.startNasTranscribe(0, '/BBC/lesson.mp3');
+  assert.equal(added.length, 0);
+  assert.equal(submitted.length, 0);
+  context.confirm = message => { confirmations.push(message); return true; };
+  await player.startNasTranscribe(0, '/BBC/lesson.mp3');
+  assert.deepEqual(added, [[0, '/BBC/lesson.mp3']]);
+  assert.deepEqual(JSON.parse(JSON.stringify(submitted)), [{ type: 'nas', nas_idx: 0, path: '/BBC/lesson.mp3' }]);
+  assert.ok(confirmations.every(message => message.includes('lesson.mp3')));
+  confirmations.length = 0;
+  await player.startNasTranscribe(0, '/BBC/lesson.video.mp4');
+  assert.equal(confirmations.length, 0);
+  assert.equal(added.length, 1);
+  assert.equal(submitted[1].path, '/BBC/lesson.video.mp4');
+});
+
+test('failed or archived NAS addition cannot silently enqueue transcription', async () => {
+  const { player, context } = await setup();
+  context.confirm = () => true;
+  context.fetch = async () => ({ ok: false, text: async () => 'write failed' });
+  let submitted = 0;
+  player.submitTranscription = async () => submitted++;
+  await player.startNasTranscribe(0, '/BBC/lesson.mp3');
+  assert.equal(submitted, 0);
+  assert.ok(player.wdError.includes('write failed'));
+  player.archiveItems = [{ type: 'nas', nas_idx: 0, path: '/BBC/archived.mp3' }];
+  context.confirm = () => { throw new Error('Archived file must not prompt to add'); };
+  context.fetch = () => { throw new Error('Archived file must not be written'); };
+  await player.startNasTranscribe(0, '/BBC/archived.mp3');
+  assert.equal(await player.addNasToLibrary(0, '/BBC/archived.mp3'), false);
+  assert.equal(submitted, 0);
+  assert.ok(player.wdError.includes('归档'));
+});
+
+test('NAS preview retranscription cancellation or failed addition preserves existing segments', async () => {
+  const { player, context, calls } = await setup();
+  player._currentNasIdx = 0;
+  player._currentNasPath = '/BBC/lesson.mp3';
+  player.currentFile = 'lesson.mp3';
+  const before = player.segments;
+  calls.length = 0;
+  context.confirm = () => false;
+  await player.reTranscribe();
+  assert.equal(player.segments, before);
+  assert.equal(calls.length, 0);
+  context.confirm = () => true;
+  context.fetch = async () => ({ ok: false, text: async () => 'write failed' });
+  await player.reTranscribe();
+  assert.equal(player.segments, before);
+  assert.ok(player.playbackError.includes('write failed'));
+});
+
+test('video repeat selects MP4 clip and intensive remains audio only', async () => {
+  const { player, calls, timers } = await setup();
+  player.currentFile = 'sample.video.mp4';
+  assert.equal(player.isVideoFile, true);
+  player.jumpToSegment(0);
+  await flushClip();
+  assert.equal(player._clipAudio, player._clipVideo);
+  assert.ok(calls.at(-1).url.includes('&video=true'));
+  assert.equal(player._audioClip.paused, true);
+  player._clipVideo.ended = true;
+  player._clipVideo.dispatch('ended');
+  assert.equal(timers.size, 1);
+  player.toggleIntensiveMode();
+  assert.equal(timers.size, 0);
+  assert.equal(player._clipVideo.paused, true);
+  player.startListeningRound(0);
+  await flushClip();
+  assert.equal(player._clipAudio, player._audioClip);
+  assert.ok(!calls.at(-1).url.includes('video=true'));
+  assert.equal(player._clipVideo.paused, true);
+  player.exitIntensiveMode();
+  assert.equal(player._clipVideo.src, '');
+  player.jumpToSegment(1);
+  await flushClip();
+  assert.equal(player._clipAudio, player._clipVideo);
+});
+
+test('video normal speed updates rendered picture and sound without double stretching', async () => {
+  const { player, calls } = await setup();
+  player.currentFile = 'example.MP4';
+  player.jumpToSegment(0);
+  await flushClip();
+  player.currentRepeat = 2;
+  player.setNormalSpeed(0.5);
+  await flushClip();
+  assert.equal(player._clipVideo.playbackRate, 1);
+  assert.equal(player._clipSpeed, 0.5);
+  assert.equal(player.currentRepeat, 2);
+  assert.ok(calls.at(-1).url.includes('speed=0.5&high_quality=true&video=true'));
+  player._pause();
+  player.togglePlay();
+  assert.equal(player._clipVideo.paused, false);
+  player.closePlayer();
+  assert.equal(player._clipVideo.src, '');
+  assert.equal(player._clipVideo.paused, true);
+});
+
 test('safe sentence start cannot include previous speech', async () => {
   const { player } = await setup();
   assert.equal(player._segStart(player.segments[1]), 3.1);
   assert.equal(player._segStart(player.segments[0]), 0.5);
   assert.equal(player._segStart(undefined), 0);
+});
+
+test('manual text correction persists shared text and rebuilds cloze without changing boundaries', async () => {
+  const { player, context, calls } = await setup();
+  player.segments[0].text = 'Connecting connecting with friends.';
+  player.currentSegIdx = 0;
+  player.listeningPlan.difficulty = 'all';
+  player.prepareCloze();
+  assert.equal(player.clozeBlanks.length, 4);
+  const before = player.segments[0];
+  let payload;
+  context.fetch = async (url, options) => {
+    payload = JSON.parse(options.body);
+    assert.equal(url, '/api/segments/text');
+    assert.equal(options.method, 'PATCH');
+    return { ok: true, json: async () => ({ segment: { ...before, text: payload.text,
+      original_text: before.text, text_edited: true, text_revision: 1 } }) };
+  };
+  player.openTextEditor(0);
+  player.textEditorDraft = 'Connecting with friends.';
+  await player.saveTextCorrection();
+  assert.equal(player.textEditorOpen, false);
+  assert.equal(player.segments[0].text, 'Connecting with friends.');
+  assert.equal(player.segments[0].start, before.start);
+  assert.equal(player.segments[0].end, before.end);
+  assert.equal(player.clozeTokens.length, 0);
+  player.prepareCloze();
+  assert.equal(player.clozeBlanks.length, 3);
+  assert.equal(payload.expected_text, before.text);
+  assert.equal(payload.type, 'local');
+  assert.ok(calls.every(c => !c.url.includes('/clear')));
+});
+
+test('manual editor cancel makes no request and server conflict retains draft', async () => {
+  const { player, context } = await setup();
+  player.segments[0].text = 'Original sentence.';
+  const requests = [];
+  context.fetch = async (url, options) => {
+    requests.push(url);
+    return { ok: false, json: async () => ({ detail: 'Another browser edited this sentence' }) };
+  };
+  player.openTextEditor(0);
+  player.textEditorDraft = 'Unsaved edit.';
+  player.closeTextEditor();
+  assert.equal(requests.length, 0);
+  player.openTextEditor(0);
+  player.textEditorDraft = '   ';
+  await player.saveTextCorrection();
+  assert.equal(requests.length, 0);
+  player.textEditorDraft = 'Keep this draft.';
+  await player.saveTextCorrection();
+  assert.equal(player.textEditorOpen, true);
+  assert.equal(player.textEditorBusy, false);
+  assert.equal(player.textEditorDraft, 'Keep this draft.');
+  assert.ok(player.textEditorError.includes('Another browser'));
+  assert.equal(player.segments[0].text, 'Original sentence.');
+});
+
+test('stale save response cannot update a different open file', async () => {
+  const { player, context } = await setup();
+  player.segments[0].text = 'Old file text.';
+  let resolve;
+  context.fetch = () => new Promise(done => { resolve = done; });
+  player.openTextEditor(0);
+  player.textEditorDraft = 'Corrected old file.';
+  const saving = player.saveTextCorrection();
+  player._stopAll();
+  player.currentFile = 'another.mp3';
+  player.segments = [{ start: 0, end: 1, text: 'New file text.' }];
+  resolve({ ok: true, json: async () => ({ segment: { start: 1, end: 3, text: 'Corrected old file.' } }) });
+  await saving;
+  assert.equal(player.segments[0].text, 'New file text.');
+  assert.equal(player.textEditorOpen, false);
+});
+
+test('restore original submits to NAS identity without rewriting cloze rules', async () => {
+  const { player, context } = await setup();
+  player._currentNasIdx = 2; player._currentNasPath = '/lessons/sample.mp3';
+  player.segments[0].text = 'Corrected.';
+  player.segments[0].original_text = 'Original original.';
+  player.segments[0].text_edited = true;
+  player.segments[0].text_revision = 4;
+  context.confirm = () => true;
+  let payload;
+  context.fetch = async (url, options) => {
+    payload = JSON.parse(options.body);
+    return { ok: true, json: async () => ({ segment: { ...player.segments[0], text: 'Original original.', text_edited: false } }) };
+  };
+  player.openTextEditor(0);
+  assert.equal(player.textEditorOriginal, 'Original original.');
+  await player.saveTextCorrection(true);
+  assert.equal(payload.type, 'nas'); assert.equal(payload.nas_idx, 2);
+  assert.equal(payload.path, '/lessons/sample.mp3');
+  assert.equal(payload.expected_revision, 4); assert.equal(payload.restore_original, true);
+  assert.equal(player.segments[0].text, 'Original original.');
 });
 
 test('exact repeat uses clip EOF, caches audio, and never uses rAF', async () => {
@@ -274,6 +710,64 @@ test('pagination, search and file keys keep large NAS lists bounded and distinct
   player.resetLibraryPage();
   assert.equal(player.visibleLibraryItems.length, 1);
   assert.notEqual(player.fileKey({ type: 'nas', nas_idx: 0, path: '/same.mp3' }), player.fileKey({ type: 'nas', nas_idx: 1, path: '/same.mp3' }));
+});
+
+test('folder select all spans pages and never toggles selected files off', async () => {
+  const { player } = await setup();
+  player.libraryItems = Array.from({ length: 62 }, (_, i) => ({ type: 'local', name: `Lesson ${i}.mp3`, library_folder: 'BBC' }));
+  player.libraryItems.push({ type: 'local', name: 'Child.mp3', library_folder: 'BBC/2026' },
+    { type: 'local', name: 'Other.mp3', library_folder: 'Other' });
+  player.selectLibraryFolder('BBC');
+  assert.equal(player.pagedLibraryItems.length, 25);
+  player.selectAllFolderFiles();
+  assert.equal(player.selectedFiles.length, 62);
+  assert.equal(player.allFolderFilesSelected, true);
+  player.setLibraryPage(3);
+  assert.equal(player.selectedFiles.length, 62);
+  assert.equal(player.pagedLibraryItems.length, 12);
+  player.selectAllFolderFiles();
+  assert.equal(player.selectedFiles.length, 62);
+  player.clearFileSelection();
+  assert.equal(player.selectedFiles.length, 0);
+  assert.equal(player.allFolderFilesSelected, false);
+});
+
+test('folder select all respects search and transcription filter and clears on folder change', async () => {
+  const { player } = await setup();
+  player.libraryItems = [
+    { type: 'local', name: 'BBC one.mp3', library_folder: 'A', transcribed: true },
+    { type: 'nas', nas_idx: 0, path: '/same.mp3', name: 'BBC two.mp3', library_folder: 'A', transcribed: true },
+    { type: 'nas', nas_idx: 1, path: '/same.mp3', name: 'BBC two.mp3', library_folder: 'A', transcribed: true },
+    { type: 'local', name: 'BBC three.mp3', library_folder: 'A', transcribed: false },
+    { type: 'local', name: 'Other.mp3', library_folder: 'A', transcribed: true },
+    { type: 'local', name: 'BBC child.mp3', library_folder: 'A/child', transcribed: true },
+  ];
+  player.selectLibraryFolder('A');
+  player.librarySearch = 'BBC'; player.libraryFilter = 'transcribed'; player.resetLibraryPage();
+  player.selectAllFolderFiles();
+  assert.equal(player.selectedFiles.length, 3);
+  assert.equal(new Set(player.selectedFiles).size, 3);
+  player.selectLibraryFolder('A/child');
+  assert.equal(player.selectedFiles.length, 0);
+});
+
+test('root select all chooses only unfiled files, empty and busy states are safe', async () => {
+  const { player } = await setup();
+  player.libraryItems = [{ type: 'local', name: 'Unfiled.mp3' },
+    { type: 'local', name: 'Filed.mp3', library_folder: 'BBC' }];
+  player.selectAllFolderFiles();
+  assert.deepEqual(Array.from(player.selectedLibraryItems, f => f.name), ['Unfiled.mp3']);
+  player.libraryBusy = true;
+  player.clearFileSelection();
+  assert.equal(player.selectedFiles.length, 1);
+  player.selectAllFolderFiles();
+  assert.equal(player.selectedFiles.length, 1);
+  player.libraryBusy = false;
+  player.selectLibraryFolder('Empty');
+  player.selectAllFolderFiles();
+  assert.equal(player.selectedFiles.length, 0);
+  assert.equal(player.allFolderFilesSelected, false);
+  player.clearFileSelection();
 });
 
 test('scroll saved before tab hide and restored when returning', async () => {

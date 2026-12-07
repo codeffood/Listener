@@ -1,6 +1,6 @@
 # Update using the server's known-working dependencies and preloaded models.
 # No dependency/model downloads and no runtime data in the build context.
-ARG BASE_IMAGE=listener-listener:latest
+ARG BASE_IMAGE=listener:20261207-2
 FROM ${BASE_IMAGE}
 WORKDIR /app
 # Remove any legacy data directory from the runtime filesystem. Real data is

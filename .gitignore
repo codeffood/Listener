@@ -9,3 +9,9 @@ __pycache__/
 *.tar
 *.tar.gz
 *.zip
+.venv/
+venv/
+.pytest_cache/
+models/
+release-manifest.json
+release-info.json

@@ -150,6 +150,29 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(result.json()["deleted_orphan"], 0)
         self.assertTrue((self.uploads / "local.json").exists())
 
+    def test_nas_mp3_video_add_remove_and_cache_status_stay_independent(self):
+        video = {'nas_idx': 0, 'nas_name': 'NAS', 'path': '/BBC/episode.video.mp4', 'name': 'episode.video.mp4'}
+        mp3 = {**video, 'path': '/BBC/episode.mp3', 'name': 'episode.mp3'}
+        cache = self.cache / '0/episode.video.json'
+        cache.write_text('[{"id":0,"start":1,"end":4,"text":"Corrected video text.","text_edited":true}]')
+        original = cache.read_bytes()
+        self.assertEqual(self.client.post('/api/library/nas', json=video).status_code, 200)
+        entries = self.client.get('/api/library').json()
+        self.assertFalse(any(e.get('path') == mp3['path'] for e in entries))
+        self.assertEqual(self.client.post('/api/library/nas', json=mp3).status_code, 200)
+        self.assertEqual(self.client.post('/api/library/nas', json={**mp3, 'nas_idx': 1}).status_code, 200)
+        entries = [e for e in self.client.get('/api/library').json() if e.get('path', '').startswith('/BBC/')]
+        self.assertEqual(len(entries), 3)
+        self.assertTrue(next(e for e in entries if e['path'] == video['path'])['transcribed'])
+        self.assertTrue(all(not e['transcribed'] for e in entries if e['path'] == mp3['path']))
+        self.assertEqual(self.client.post('/api/webdav/nas/transcribe/status', json=video).json()['status'], 'done')
+        self.assertEqual(self.client.post('/api/webdav/nas/transcribe/status', json=mp3).json()['status'], 'not_started')
+        self.assertEqual(self.client.request('DELETE', '/api/library/entry', json={'nas_idx': 0, 'path': mp3['path']}).status_code, 200)
+        remaining = self.client.get('/api/library').json()
+        self.assertTrue(any(e.get('path') == video['path'] for e in remaining))
+        self.assertTrue(any(e.get('path') == mp3['path'] and e['nas_idx'] == 1 for e in remaining))
+        self.assertEqual(cache.read_bytes(), original)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,7 +29,7 @@ def main():
         library.write_text(json.dumps([{'type': 'local', 'name': 'normal.wav'}]))
         segments = [
             {'id': 0, 'start': 0, 'end': 3, 'text': 'Hello, this is the first complete sentence.'},
-            {'id': 1, 'start': 3.2, 'end': 7, 'text': 'Copy this second sentence without starting playback.'},
+            {'id': 1, 'start': 3.2, 'end': 7, 'text': 'Copy this second sentence without starting playback.', 'needs_boundary_review': True},
         ]
         with wave.open(str(uploads / 'normal.wav'), 'wb') as wav:
             wav.setnchannels(1); wav.setsampwidth(2); wav.setframerate(16000)
@@ -65,6 +65,25 @@ def main():
                     page.goto(f'http://127.0.0.1:{port}/')
                     page.locator('#library-scroll').get_by_role('button', name='▶ 播放', exact=True).click()
                     page.wait_for_function('Alpine.$data(document.body).segments.length===2')
+                    assert page.locator('header h1').inner_text() == '🎧 Listener'
+                    assert page.get_by_text('较长，建议核对边界', exact=True).count() == 0
+                    assert page.evaluate('Alpine.$data(document.body).segments[1].needs_boundary_review')
+                    title = page.get_by_label('当前播放文件及文件夹位置', exact=True)
+                    tooltip = page.get_by_role('tooltip')
+                    assert not tooltip.is_visible()
+                    title.hover()
+                    assert tooltip.is_visible()
+                    assert tooltip.inner_text() == 'normal.wav\n文件夹：全部文件（待整理）'
+                    page.evaluate("Alpine.$data(document.body).libraryItems[0].library_folder='BBC/2026/Week 1'")
+                    page.wait_for_function("document.getElementById('player-file-location').textContent.includes('BBC › 2026 › Week 1')")
+                    assert tooltip.is_visible()
+                    page.mouse.move(0, 0)
+                    assert not tooltip.is_visible()
+                    title.focus()
+                    assert tooltip.is_visible()
+                    page.evaluate("Alpine.$data(document.body).libraryItems[0].library_folder=''")
+                    page.wait_for_function("document.getElementById('player-file-location').textContent.includes('待整理')")
+                    title.evaluate('el=>el.blur()')
                     control = page.get_by_label('普通播放速度', exact=True)
                     page.wait_for_function("document.querySelector('select[aria-label=\"普通播放速度\"]').value==='1'")
                     assert page.evaluate('Alpine.$data(document.body)._audio.playbackRate') == 1
@@ -87,7 +106,7 @@ def main():
                     page.get_by_label('复制第 1 句文本', exact=True).click()
                     page.wait_for_function('Alpine.$data(document.body).copiedSegmentIdx===0')
                     assert page.evaluate('window.fallbackCalls') == 1
-                    assert page.locator('textarea').count() == 0
+                    assert page.get_by_label('临时复制文本', exact=True).count() == 0
                     # Closing/reloading saves an exact ordinary position and
                     # restores seek and sentence highlight without autoplay.
                     page.evaluate('''() => {const s=Alpine.$data(document.body);s.hideText=false;s._audio.currentTime=4.3;}''')
@@ -129,6 +148,11 @@ def main():
                     assert page.evaluate('Alpine.$data(document.body)._audio.playbackRate') == 0.75
                     page.set_viewport_size({'width': 390, 'height': 844})
                     page.wait_for_timeout(150)
+                    title.focus()
+                    assert tooltip.is_visible()
+                    bounds = tooltip.bounding_box()
+                    assert bounds['x'] >= 0 and bounds['x'] + bounds['width'] <= 390
+                    title.evaluate('el=>el.blur()')
                     assert page.get_by_label('复制第 2 句文本', exact=True).is_visible()
                     assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
                     # NAS paths with identical basenames must not share bookmarks.

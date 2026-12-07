@@ -1,17 +1,20 @@
 services:
   listener:
-    image: ${LISTENER_IMAGE:-listener:local}
+    image: listener:local
     build: .
-    container_name: listener
+    container_name: listener-local
     restart: always
     ports:
-      - "19080:19080"
+      - "127.0.0.1:19082:19080"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - type: bind
-        source: ${LISTENER_DATA_DIR:-../listener-data}
+        source: ${LISTENER_DATA_DIR:-../listener-local-data}
         target: /app/data
+      - type: bind
+        source: ${LISTENER_MODEL_CACHE_DIR:-../listener-local-models}
+        target: /root/.cache/huggingface
     environment:
       - TZ=Asia/Shanghai
     healthcheck:

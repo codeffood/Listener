@@ -10,3 +10,8 @@ data/**
 *.tar.gz
 *.zip
 deployment/.env
+.venv
+venv
+.pytest_cache
+models
+*.log

@@ -13,6 +13,7 @@ from core.settings import load_settings
 from core.transcriber import transcribe
 from api.files import _transcribe_lock
 from core.audio import sentence_clip
+from core.video import sentence_video
 from core.nas_cache import legacy_cache
 
 router = APIRouter(prefix="/api/webdav", tags=["webdav"])
@@ -113,7 +114,7 @@ class NasFileRequest(BaseModel):
 
 @router.get("/nas/segment")
 def stream_nas_segment(nas_idx: int, path: str, segment_id: int,
-                       speed: float = Query(1.0, ge=0.5, le=2.0), high_quality: bool = False):
+                       speed: float = Query(1.0, ge=0.5, le=2.0), high_quality: bool = False, video: bool = False):
     nas = _get_nas(nas_idx)
     cache = _read_cache_path(nas_idx, path)
     if not cache.exists():
@@ -131,10 +132,11 @@ def stream_nas_segment(nas_idx: int, path: str, segment_id: int,
             source.parent.mkdir(parents=True, exist_ok=True)
             source.write_bytes(audio)
     try:
-        clip = sentence_clip(source, segments, segment_id, load_settings().get("seek_start_offset", 0.1), speed, high_quality)
+        offset = load_settings().get("seek_start_offset", 0.1)
+        clip = sentence_video(source, segments, segment_id, offset, speed) if video else sentence_clip(source, segments, segment_id, offset, speed, high_quality)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
-    return Response(clip, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+    return Response(clip, media_type="video/mp4" if video else "audio/wav", headers={"Cache-Control": "no-store"})
 
 
 def _get_nas(nas_idx: int) -> dict:

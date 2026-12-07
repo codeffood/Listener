@@ -11,6 +11,7 @@ import aiofiles
 from core.transcriber import transcribe
 from core.settings import load_settings
 from core.audio import sentence_clip
+from core.video import sentence_video
 
 router = APIRouter(prefix="/api/files", tags=["files"])
 logger = logging.getLogger(__name__)
@@ -186,7 +187,7 @@ class TranscribeRequest(BaseModel):
 
 
 @router.get("/segment/{filename}/{segment_id}")
-def serve_segment(filename: str, segment_id: int, speed: float = Query(1.0, ge=0.5, le=2.0), high_quality: bool = False):
+def serve_segment(filename: str, segment_id: int, speed: float = Query(1.0, ge=0.5, le=2.0), high_quality: bool = False, video: bool = False):
     safe_name = Path(filename).name
     path = UPLOAD_DIR / safe_name
     if not path.exists():
@@ -197,10 +198,11 @@ def serve_segment(filename: str, segment_id: int, speed: float = Query(1.0, ge=0
     if segments is None:
         raise HTTPException(404, "请先对文件分句")
     try:
-        clip = sentence_clip(path, segments, segment_id, load_settings().get("seek_start_offset", 0.1), speed, high_quality)
+        offset = load_settings().get("seek_start_offset", 0.1)
+        clip = sentence_video(path, segments, segment_id, offset, speed) if video else sentence_clip(path, segments, segment_id, offset, speed, high_quality)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
-    return Response(clip, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+    return Response(clip, media_type="video/mp4" if video else "audio/wav", headers={"Cache-Control": "no-store"})
 
 
 @router.delete("/transcribe/{filename}/clear")

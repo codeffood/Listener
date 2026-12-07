@@ -47,6 +47,8 @@ function app() {
     _currentNasPath: '',
     _audio: null,
     _clipAudio: null,
+    _audioClip: null,
+    _clipVideo: null,
     _clipActive: false,
     _clipReady: false,
     _clipStart: 0,
@@ -84,22 +86,34 @@ function app() {
       this.initNormalProgress();
       this._clipAudio = document.createElement('audio');
       this._clipAudio.preload = 'auto';
-      this._clipAudio.addEventListener('timeupdate', () => {
-        if (this._clipActive) this.currentTime = this._clipStart + this._clipAudio.currentTime * this._clipSpeed;
-        if (this.playing) this.saveNormalPosition();
-      });
-      this._clipAudio.addEventListener('ended', () => {
-        if (this._clipActive && this._clipReady && this._clipAudio.ended && this.playing) {
-          if (this.intensiveMode) this.onIntensiveEnded();
-          else this._scheduleRepeatNext();
-        }
-      });
-      this._clipAudio.addEventListener('error', () => {
-        if (this._clipActive && this._clipReady && this.playing) {
-          this._pause();
-          this._clipReady = false;
-          this.playbackError = '句子音频加载失败，请重试或重新分句。';
-        }
+      this._audioClip = this._clipAudio;
+      this._clipVideo = document.getElementById('video-clip-player');
+      for (const media of [this._audioClip, this._clipVideo]) {
+        media.addEventListener('timeupdate', () => {
+          if (media !== this._clipAudio) return;
+          if (this._clipActive) this.currentTime = this._clipStart + this._clipAudio.currentTime * this._clipSpeed;
+          if (this.playing) this.saveNormalPosition();
+        });
+        media.addEventListener('ended', () => {
+          if (media !== this._clipAudio) return;
+          if (this._clipActive && this._clipReady && this._clipAudio.ended && this.playing) {
+            if (this.intensiveMode) this.onIntensiveEnded();
+            else this._scheduleRepeatNext();
+          }
+        });
+        media.addEventListener('error', () => {
+          if (media !== this._clipAudio) return;
+          if (this._clipActive && this._clipReady && this.playing) {
+            this._pause();
+            this._clipReady = false;
+            this.playbackError = '句子片段加载失败，请重试或检查视频编码。';
+          }
+        });
+      }
+      this._audio.addEventListener('error', () => {
+        if (!this.currentFile || this._clipActive || this.intensiveMode) return;
+        this._pause();
+        this.playbackError = '媒体无法播放：浏览器可能不支持此文件编码，请尝试 H.264/AAC 的 MP4 或 WebM。';
       });
       this._audio.addEventListener('timeupdate', () => {
         if (!this._clipActive && !this._normalRestoring) this.currentTime = this._audio.currentTime;
@@ -117,6 +131,10 @@ function app() {
         this._onTrackEnded();
       });
       await this.loadSettings();
+      await this.loadAIConfig();
+      if (this.$watch) this.$watch('tab', value => {
+        if (value !== 'settings') { this.aiKeyDraft = ''; this.aiClearKey = false; }
+      });
       await this.loadListeningPlan();
       if (this.wdSelectedNas !== '' && !this.settings.nas_list?.[Number(this.wdSelectedNas)]) this.wdSelectedNas = '';
       await this.loadLibrary();
@@ -287,10 +305,22 @@ function app() {
     },
 
     async startNasTranscribe(nasIdx, remotePath) {
-      if (!this.libraryItems.some(f => f.type === 'nas' && f.path === remotePath && Number(f.nas_idx) === Number(nasIdx))) {
-        await this.addNasToLibrary(nasIdx, remotePath);
-      }
+      if (!await this.ensureNasInLibrary(nasIdx, remotePath)) return;
       await this.submitTranscription({ type: 'nas', nas_idx: nasIdx, path: remotePath });
+    },
+
+    async ensureNasInLibrary(nasIdx, remotePath) {
+      this.wdError = '';
+      if (!this.nasIsInLibrary(nasIdx, remotePath)) {
+        if (this.nasIsArchived(nasIdx, remotePath)) {
+          this.wdError = '该文件已归档，请先在归档库恢复后再分句。';
+          return false;
+        }
+        const name = remotePath.split('/').pop();
+        if (!confirm(`分句需要先加入文件库，是否仅加入「${name}」并提交分句？同目录的其他音频或视频不会加入。`)) return false;
+        return this.addNasToLibrary(nasIdx, remotePath);
+      }
+      return true;
     },
 
     async openFile(filename, splitByPunctuation = false) {
@@ -397,15 +427,7 @@ function app() {
       this._audio.src = streamUrl;
       this._audio.load();
 
-      // Register in library
-      const nasName = (this.settings.nas_list[nasIdx] || {}).name || '';
-      await fetch('/api/library/nas', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ nas_idx: nasIdx, nas_name: nasName, path: remotePath, name: displayName }),
-      });
-      await this.loadLibrary();
-
+      // Preview only: opening an MP3 or video must not change library membership.
       // Only load existing cache — do NOT trigger transcription automatically
       const r = await fetch('/api/webdav/nas/transcribe/status', {
         method: 'POST',
@@ -456,6 +478,10 @@ function app() {
       if (!this.currentFile) return;
       if (this.transcribingFiles[this._currentNasIdx !== null ? this._currentNasPath : this.currentFile]) {
         this.playbackError = '当前文件正在排队或分句，请等待完成或在任务报表中取消等待任务。';
+        return;
+      }
+      if (this._currentNasIdx !== null && !await this.ensureNasInLibrary(this._currentNasIdx, this._currentNasPath)) {
+        this.playbackError = this.wdError;
         return;
       }
       this.segments = [];
@@ -514,6 +540,39 @@ function app() {
     },
 
     // ── 核心 seek ─────────────────────────────────────────
+    get currentFileLocation() {
+      if (!this.currentFile) return '';
+      const identity = this._currentNasIdx === null
+        ? { type: 'local', name: this.currentFile }
+        : { type: 'nas', nas_idx: this._currentNasIdx, path: this._currentNasPath };
+      const key = this.fileKey(identity);
+      const entry = [...this.libraryItems, ...this.archiveItems].find(item => this.fileKey(item) === key);
+      const breadcrumb = path => path.split('/').filter(Boolean).join(' › ');
+      let location;
+      if (!entry) {
+        location = this._currentNasIdx === null ? '未加入文件库' : '未加入文件库（NAS 试听）';
+      } else if (entry.archived) {
+        location = '归档库' + (entry.archive_folder ? ' › ' + breadcrumb(entry.archive_folder) : '');
+        if (entry.library_folder) location += '\n原分类：' + breadcrumb(entry.library_folder);
+      } else {
+        location = entry.library_folder ? breadcrumb(entry.library_folder) : '全部文件（待整理）';
+      }
+      return this.currentFile + '\n文件夹：' + location;
+    },
+
+    get isVideoFile() {
+      return /\.(mp4|mkv|avi|mov|webm)$/i.test(this.currentFile);
+    },
+
+    async fullscreenVideo() {
+      const media = this._clipActive ? this._clipVideo : this._audio;
+      try {
+        if (media.requestFullscreen) await media.requestFullscreen();
+        else if (media.webkitEnterFullscreen) media.webkitEnterFullscreen();
+        else this.playbackError = '当前浏览器不支持视频全屏。';
+      } catch { this.playbackError = '无法进入全屏，请在浏览器中允许全屏操作。'; }
+    },
+
     loadNormalSpeed() {
       this.normalSpeed = 1;
       try {
@@ -651,11 +710,13 @@ function app() {
     _clearClipCache() {
       this._clipActive = false;
       this._clipReady = false;
-      if (this._clipAudio) {
-        this._clipAudio.pause();
-        this._clipAudio.removeAttribute('src');
-        this._clipAudio.load();
+      for (const media of [this._audioClip, this._clipVideo]) {
+        if (!media) continue;
+        media.pause();
+        media.removeAttribute('src');
+        media.load();
       }
+      this._clipAudio = this._audioClip;
       for (const url of Object.values(this._clipUrls)) URL.revokeObjectURL(url);
       this._clipUrls = {};
       this.playbackError = '';
@@ -665,6 +726,8 @@ function app() {
       const token = ++this._seekToken;
       this._cancelPendingSeek();
       this._audio.pause();
+      this._clipAudio.pause();
+      this._clipAudio = this.isVideoFile && !this.intensiveMode ? this._clipVideo : this._audioClip;
       this._clipAudio.pause();
       if (this._clipRequest) this._clipRequest.abort();
       if (this._repeatTimer) { clearTimeout(this._repeatTimer); this._repeatTimer = null; }
@@ -677,6 +740,7 @@ function app() {
         : `/api/files/segment/${encodeURIComponent(this.currentFile)}/${idx}`;
       const renderedSpeed = this.intensiveMode ? this.activeListeningRound.speed : this.normalSpeed;
       endpoint += `${endpoint.includes('?') ? '&' : '?'}speed=${renderedSpeed}&high_quality=true`;
+      if (this.isVideoFile && !this.intensiveMode) endpoint += '&video=true';
       const key = endpoint + ':' + (this.settings.seek_start_offset ?? 0.1);
       try {
         let url = this._clipUrls[key];
@@ -975,6 +1039,9 @@ function app() {
     },
 
     _stopAll() {
+      this.closeAIReview();
+      this.closeTextEditor();
+      this.textEditorMessage = '';
       this._pause();
       this._copyToken++;
       this.copiedSegmentIdx = -1;
@@ -1150,18 +1217,41 @@ function app() {
     },
 
     async addNasToLibrary(nasIdx, remotePath) {
-      const nasName = (this.settings.nas_list[nasIdx] || {}).name || '';
+      this.wdError = '';
+      if (this.nasIsArchived(nasIdx, remotePath)) {
+        this.wdError = '该文件已归档，请在归档库恢复；试听不会改变归档状态。';
+        return false;
+      }
+      const nasName = this.settings.nas_list?.[nasIdx]?.name || '';
       const name = remotePath.split('/').pop();
-      await fetch('/api/library/nas', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ nas_idx: nasIdx, nas_name: nasName, path: remotePath, name }),
-      });
-      await this.loadLibrary();
+      try {
+        const response = await fetch('/api/library/nas', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ nas_idx: Number(nasIdx), nas_name: nasName, path: remotePath, name }),
+        });
+        if (!response.ok) throw new Error(await response.text());
+        await this.loadLibrary();
+        return true;
+      } catch (error) {
+        this.wdError = '加入文件库失败：' + error.message;
+        return false;
+      }
+    },
+
+    nasIsInLibrary(nasIdx, path) {
+      return this.libraryItems.some(f => f.type === 'nas' && !f.archived
+        && Number(f.nas_idx) === Number(nasIdx) && f.path === path);
+    },
+
+    nasIsArchived(nasIdx, path) {
+      return this.archiveItems.some(f => f.type === 'nas'
+        && Number(f.nas_idx) === Number(nasIdx) && f.path === path);
     },
 
     nasIsTranscribed(nasIdx, path) {
-      const entry = this.libraryItems.find(f => f.type === 'nas' && f.nas_idx === nasIdx && f.path === path);
+      const entry = this.libraryItems.find(f => f.type === 'nas' && !f.archived
+        && Number(f.nas_idx) === Number(nasIdx) && f.path === path);
       return entry ? entry.transcribed : false;
     },
 
@@ -1212,5 +1302,7 @@ function app() {
   Object.defineProperties(state, Object.getOwnPropertyDescriptors(libraryUI()));
   Object.defineProperties(state, Object.getOwnPropertyDescriptors(jobsUI()));
   Object.defineProperties(state, Object.getOwnPropertyDescriptors(normalProgressUI()));
+  Object.defineProperties(state, Object.getOwnPropertyDescriptors(textEditorUI()));
+  Object.defineProperties(state, Object.getOwnPropertyDescriptors(aiReviewUI()));
   return Object.defineProperties(state, Object.getOwnPropertyDescriptors(intensiveUI()));
 }

@@ -43,10 +43,14 @@
 
       <!-- 播放器主界面 -->
       <div x-show="currentFile">
-        <div class="flex items-center justify-between mb-3">
-          <span class="text-sm text-gray-400 truncate" x-text="currentFile"></span>
+        <div class="flex items-center justify-between gap-3 mb-3">
+          <div class="player-file-title">
+            <span tabindex="0" aria-label="当前播放文件及文件夹位置" aria-describedby="player-file-location"
+              class="player-file-name text-sm text-gray-400" x-text="currentFile"></span>
+            <span id="player-file-location" role="tooltip" class="player-file-tooltip" x-text="currentFileLocation"></span>
+          </div>
           <button @click="closePlayer()"
-            class="text-xs text-gray-500 hover:text-red-400">✕ 关闭</button>
+            class="text-xs text-gray-500 hover:text-red-400 shrink-0">✕ 关闭</button>
         </div>
 
         <!-- 分句状态提示 -->
@@ -179,6 +183,17 @@
         </section>
 
         <div x-show="!intensiveMode">
+
+        <section x-show="isVideoFile" x-cloak class="video-panel mb-4" aria-label="视频播放区">
+          <video id="audio-player" x-ref="audio" x-show="isVideoFile && !_clipActive && !intensiveMode"
+            playsinline preload="metadata" @click="togglePlay()" aria-label="原视频画面"></video>
+          <video id="video-clip-player" x-show="isVideoFile && _clipActive && !intensiveMode"
+            playsinline preload="auto" @click="togglePlay()" aria-label="单句复读视频画面"></video>
+          <div class="video-caption">
+            <span x-text="repeatMode ? '视频单句复读 · 点击画面播放 / 暂停' : '原视频 · 点击画面播放 / 暂停'"></span>
+            <button @click="fullscreenVideo()" class="text-xs px-3 py-2 bg-gray-800 rounded" aria-label="视频全屏">全屏</button>
+          </div>
+        </section>
 
         <!-- 当前句显示（有分句数据时） -->
         <div x-show="segments.length > 0" class="mb-3">
@@ -315,7 +330,7 @@
                 class="text-xs px-2 py-1 rounded flex items-center gap-1 transition-colors">
                 <span x-text="hideText ? '👁 显示' : '🙈 听写'"></span>
               </button>
-              <button @click="confirm('重新分句会清除当前结果，确定？') && reTranscribe()"
+              <button @click="confirm(hasManualTextEdits ? '重新分句会清除当前结果及手工修正文本，确定？通常修正错词只需编辑文本。' : '重新分句会清除当前结果，确定？') && reTranscribe()"
                 class="text-xs bg-gray-700 hover:bg-gray-600 px-2 py-1 rounded flex items-center gap-1">
                 <span>↺</span><span>重新分句</span>
               </button>
@@ -324,6 +339,7 @@
                 class="text-xs bg-gray-700 hover:bg-gray-600 px-2 py-1 rounded flex items-center gap-1">
                 <span>↓</span><span>导出</span>
               </button>
+              <button @click="openAIReview()" :disabled="transcribeStatus==='processing'" class="text-xs bg-indigo-700 hover:bg-indigo-600 px-2 py-1 rounded disabled:opacity-40">AI 校验分句</button>
               <span class="text-xs text-gray-600 bg-gray-800 px-2 py-0.5 rounded-full" x-text="`${segments.length} 句`"></span>
             </div>
           </div>
@@ -340,7 +356,7 @@
                   x-text="idx+1"></span>
                 <div class="segment-text text-sm leading-relaxed flex-1 min-w-0">
                   <p x-text="hideText ? '···' : seg.text"></p>
-                  <span x-show="seg.needs_boundary_review" class="text-xs text-amber-400" title="没有可靠词级意群边界，保留原句而非机械截断">较长，建议核对边界</span>
+                  <span x-show="seg.text_edited" class="text-xs text-green-400">已手工修正</span>
                 </div>
                 <span class="text-xs shrink-0 font-mono tabular-nums"
                   :class="idx === currentSegIdx ? 'text-blue-200' : 'text-gray-600 group-hover:text-gray-400'"
@@ -349,10 +365,14 @@
                   :aria-label="'复制第 ' + (idx+1) + ' 句文本'" title="复制本句原文"
                   class="segment-copy shrink-0 text-xs bg-gray-700/70 hover:bg-gray-600 rounded px-2 py-2 disabled:opacity-30"
                   x-text="copiedSegmentIdx===idx ? '✓ 已复制' : '复制'"></button>
+                <button @click.stop="openTextEditor(idx)" :disabled="transcribeStatus==='processing'"
+                  :aria-label="'编辑第 ' + (idx+1) + ' 句文本'" title="只修改文本，不重新分句或改变播放时间"
+                  class="segment-edit shrink-0 text-xs bg-gray-700/70 hover:bg-gray-600 rounded px-2 py-2 disabled:opacity-30">编辑</button>
               </div>
             </template>
           </div>
           <p x-show="copyMessage" x-text="copyMessage" role="status" aria-live="polite" class="text-xs mt-2" :class="copyFailed ? 'text-red-400' : 'text-green-400'"></p>
+          <p x-show="textEditorMessage" x-text="textEditorMessage" role="status" class="text-xs text-green-400 mt-2"></p>
         </div>
 
         </div>
@@ -438,7 +458,17 @@
             <span class="text-sm flex-1 truncate" x-text="libraryFolder || '全部文件'"></span>
             <button x-show="libraryFolder" @click="renameLibraryFolder(libraryFolder)" :disabled="libraryBusy" class="text-xs text-blue-400">重命名</button>
             <button x-show="libraryFolder" @click="deleteLibraryFolder(libraryFolder)" :disabled="libraryBusy" class="text-xs text-gray-400">删除分类</button>
-            <button @click="selectVisibleFiles()" class="text-xs text-gray-400">选择本页</button>
+            <button @click="selectVisibleFiles()" :disabled="libraryBusy || !pagedLibraryItems.length"
+              title="切换当前页文件的选中状态" class="text-xs text-gray-400 disabled:opacity-40">选择本页</button>
+          </div>
+          <div class="flex flex-wrap items-center gap-2 mb-3 text-xs" aria-label="文件夹批量选择">
+            <button @click="selectAllFolderFiles()" :disabled="libraryBusy || !visibleLibraryItems.length || allFolderFilesSelected"
+              aria-label="全选当前文件夹" title="选中当前文件夹全部匹配文件，包含所有分页，不含子文件夹"
+              class="bg-blue-800 rounded px-3 py-2 disabled:opacity-40">全选</button>
+            <button @click="clearFileSelection()" :disabled="libraryBusy || !selectedFiles.length" aria-label="全取消文件选择"
+              class="bg-gray-700 rounded px-3 py-2 disabled:opacity-40">全取消</button>
+            <span class="text-gray-400" x-text="`已选 ${selectedFiles.length} / 当前匹配 ${visibleLibraryItems.length}`"></span>
+            <span class="text-gray-500">全选包含所有分页，遵循搜索和筛选，不含子文件夹。</span>
           </div>
           <div class="flex flex-wrap items-center gap-3 mb-3 rounded bg-gray-900 px-3 py-2 text-xs">
             <span x-text="libraryFolder ? '当前分类批量分句' : '未分组文件批量分句'" class="text-gray-400"></span>
@@ -630,6 +660,7 @@
           class="text-xs px-3 py-1.5 rounded-full transition-colors">Z→A</button>
       </div>
 
+      <p x-show="wdSelectedNas!==''" class="text-xs text-gray-400 mb-2">播放仅试听，不自动入库。MP3 与视频可分别加入、分别播放；分句只处理所选文件。</p>
       <div id="webdav-scroll" class="library-scroll space-y-1" @scroll.debounce.100ms="rememberListScroll('webdav', $event)">
         <template x-for="item in wdItems" :key="item.path">
           <div @click="item.is_dir ? enterDir(item.path) : null"
@@ -644,16 +675,16 @@
                 class="text-xs bg-gray-700 hover:bg-gray-600 px-2.5 py-1 rounded-full">进入 →</button>
               <template x-if="!item.is_dir && isAudio(item.name)">
                 <span class="flex gap-1.5">
-                  <button x-show="!libraryItems.some(f => f.type==='nas' && f.path===item.path)"
+                  <button x-show="!nasIsInLibrary(wdSelectedNas, item.path)"
                     @click="addNasToLibrary(parseInt(wdSelectedNas), item.path)"
                     class="text-xs bg-gray-700 hover:bg-green-700 px-2.5 py-1 rounded-full transition-colors">+ 加入库</button>
-                  <span x-show="libraryItems.some(f => f.type==='nas' && f.path===item.path)"
+                  <span x-show="nasIsInLibrary(wdSelectedNas, item.path)"
                     class="text-xs bg-green-800 text-green-300 px-2.5 py-1 rounded-full">✓ 已在库</span>
                   <button x-show="!nasIsTranscribed(parseInt(wdSelectedNas), item.path)"
                     @click="startNasTranscribe(parseInt(wdSelectedNas), item.path)"
                     class="text-xs bg-gray-700 hover:bg-blue-700 px-2.5 py-1 rounded-full flex items-center gap-1 transition-colors">
-                    <span x-show="transcribingFiles[item.path]" class="animate-spin inline-block w-3 h-3 border border-white border-t-transparent rounded-full"></span>
-                    <span x-text="transcribingFiles[item.path] ? '分句中...' : '分句'"></span>
+                    <span x-show="fileJobLabel('nas', item.name, item.path, wdSelectedNas)!=='分句'" class="animate-spin inline-block w-3 h-3 border border-white border-t-transparent rounded-full"></span>
+                    <span x-text="fileJobLabel('nas', item.name, item.path, wdSelectedNas)"></span>
                   </button>
                   <button @click="openNasFile(parseInt(wdSelectedNas), item.path)"
                     class="text-xs bg-blue-700 hover:bg-blue-600 px-2.5 py-1 rounded-full">▶ 播放</button>
@@ -671,6 +702,41 @@
 
     <!-- 设置 Tab -->
     <div x-show="tab==='settings'" class="space-y-5">
+
+      <section class="bg-gray-800 rounded-xl p-4 space-y-3" aria-label="DeepSeek API 设置">
+        <h2 class="text-sm font-semibold">DeepSeek AI 语义分句</h2>
+        <p class="text-xs text-gray-400">仅在点击「AI 校验分句」并确认后发送转录文字和时间信息，可能产生费用；不发送原媒体或 NAS 凭据。API Key 独立保存在服务端，空白表示保留，不回显。无账号认证，仅限可信内网；HTTP 不加密传输 Key，请勿对公网开放。</p>
+        <label class="block text-xs text-gray-300">接口地址<input aria-label="DeepSeek 接口地址" x-model="aiConfig.base_url" class="block w-full mt-1 bg-gray-700 rounded px-3 py-2" /></label>
+        <label class="block text-xs text-gray-300">模型名<input aria-label="DeepSeek 模型名" x-model="aiConfig.model" class="block w-full mt-1 bg-gray-700 rounded px-3 py-2" /></label>
+        <p class="text-xs text-gray-400">新配置默认 deepseek-flash，也可填写 deepseek-v4-pro 等账户可用且支持 JSON 输出的模型名。已有模型不自动更换，接口报错不自动重试。</p>
+        <p class="text-xs text-gray-400" x-text="aiConfig.has_api_key ? 'API Key 状态：已保存' : 'API Key 状态：未配置'"></p>
+        <label class="block text-xs text-gray-300">API Key<input type="password" autocomplete="new-password" spellcheck="false" aria-label="DeepSeek API Key" x-model="aiKeyDraft" :placeholder="aiConfig.has_api_key ? '已保存；留空保留，输入新 Key 替换' : '填写 API Key'" class="block w-full mt-1 bg-gray-700 rounded px-3 py-2" /></label>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label class="block text-xs text-gray-300">思考模式
+            <select aria-label="DeepSeek 思考模式" x-model="aiConfig.thinking" class="block w-full mt-1 bg-gray-700 rounded px-3 py-2">
+              <option value="enabled">开启（语义审校）</option><option value="disabled">关闭（快速对比）</option>
+            </select>
+          </label>
+          <label class="block text-xs text-gray-300">思考强度
+            <select aria-label="DeepSeek 思考强度" x-model="aiConfig.reasoning_effort" :disabled="aiConfig.thinking==='disabled'" class="block w-full mt-1 bg-gray-700 rounded px-3 py-2 disabled:opacity-40">
+              <option value="low">低（默认）</option><option value="high">高</option><option value="max">最高</option>
+            </select>
+          </label>
+          <label class="block text-xs text-gray-300">最大输出预算（token）
+            <input type="number" aria-label="DeepSeek 最大输出预算" min="1" max="393216" step="1" x-model.number="aiConfig.max_tokens" class="block w-full mt-1 bg-gray-700 rounded px-3 py-2" />
+          </label>
+          <label class="block text-xs text-gray-300">超时（秒）
+            <input type="number" aria-label="DeepSeek 超时秒数" min="30" max="600" step="1" x-model.number="aiConfig.timeout" class="block w-full mt-1 bg-gray-700 rounded px-3 py-2" />
+          </label>
+        </div>
+        <p class="text-xs text-gray-400">建议开启思考、低强度、32768 token、300 秒。输出预算包含思考，是上限而非固定费用；提高强度或预算可能增加耗时和实际费用。超时不是服务端取消，超时后仍可能计费，请勿连续重试。</p>
+        <div class="flex flex-wrap items-center gap-3">
+          <label class="text-xs"><input type="checkbox" x-model="aiClearKey" /> 删除已保存的 API Key</label>
+          <button @click="saveAIConfig()" :disabled="aiConfigBusy" class="bg-indigo-700 px-3 py-2 rounded text-sm disabled:opacity-40">保存 AI 设置</button>
+        </div>
+        <p x-show="aiConfigError" x-text="aiConfigError" class="text-xs text-red-400" role="alert"></p>
+        <p x-show="aiConfigMessage" x-text="aiConfigMessage" class="text-xs text-green-400" role="status"></p>
+      </section>
 
       <div class="bg-gray-800 rounded-xl p-4 space-y-4">
         <h2 class="text-sm font-semibold text-gray-300 uppercase tracking-wide">复读参数</h2>
@@ -987,11 +1053,112 @@
     </div>
   </div>
 
-  <audio id="audio-player" x-ref="audio"></audio>
+  <div x-show="textEditorOpen" x-cloak class="text-editor-backdrop" @keydown.escape.stop="!textEditorBusy && closeTextEditor()">
+    <section role="dialog" aria-modal="true" aria-labelledby="text-editor-title" class="text-editor-dialog">
+      <h2 id="text-editor-title" class="text-lg font-semibold mb-2" x-text="'编辑第 ' + (textEditorIdx+1) + ' 句文本'"></h2>
+      <p class="text-xs text-gray-400 mb-3">只修正文字，不改变音频、视频或时间边界，不需要重新识别。保存后挖空按新文本生成。</p>
+      <label for="sentence-text-input" class="text-sm text-gray-300">本句文本</label>
+      <textarea id="sentence-text-input" x-model="textEditorDraft" :disabled="textEditorBusy" maxlength="20000" rows="5"
+        @keydown.ctrl.enter.prevent="saveTextCorrection()" class="text-editor-input" spellcheck="true"></textarea>
+      <details class="mb-3 text-sm text-gray-400">
+        <summary>最初识别原文</summary>
+        <p x-text="textEditorOriginal" class="mt-2 whitespace-pre-wrap break-words"></p>
+      </details>
+      <p x-show="textEditorError" x-text="textEditorError" role="alert" class="text-sm text-red-400 mb-3"></p>
+      <div class="flex flex-wrap gap-2">
+        <button @click="saveTextCorrection()" :disabled="textEditorBusy || !textEditorDraft.trim()" class="bg-blue-600 rounded px-4 py-2 text-sm disabled:opacity-40" x-text="textEditorBusy ? '保存中…' : '保存文本'"></button>
+        <button @click="saveTextCorrection(true)" :disabled="textEditorBusy || !_textEditorTarget?.segment.text_edited" class="bg-gray-700 rounded px-3 py-2 text-sm disabled:opacity-40">恢复识别原文</button>
+        <button @click="closeTextEditor()" :disabled="textEditorBusy" class="ml-auto bg-gray-700 rounded px-4 py-2 text-sm disabled:opacity-40">取消</button>
+      </div>
+    </section>
+  </div>
   <script src="/static/library-ui.js"></script>
   <script src="/static/jobs-ui.js"></script>
   <script src="/static/normal-progress.js"></script>
   <script src="/static/intensive.js"></script>
+<div x-show="aiOpen" x-cloak class="text-editor-backdrop" @keydown.escape.stop="closeAIReview()">
+  <section role="dialog" aria-modal="true" aria-labelledby="ai-review-title" class="text-editor-dialog ai-review-dialog">
+    <h2 id="ai-review-title" class="text-lg font-semibold">AI 校验分句</h2>
+    <p class="text-xs text-gray-300 mt-2 break-words" x-text="'当前文件：' + currentFile"></p>
+    <p x-show="aiSaveLabel" x-text="aiSaveLabel" class="ai-save-state" :class="aiPreview?.save_state==='saved' ? 'ai-save-success' : ''" role="status" aria-label="AI 保存状态"></p>
+    <p x-show="aiMessage" x-text="aiMessage" role="status" class="text-sm text-green-300 my-3" aria-label="AI 操作反馈"></p>
+    <p class="text-xs text-gray-400 my-3">全文上下文审校，只调整边界，不自动纠正错词。已手工修正的段落锁定；无词级时间的字幕只允许整体合并。目标时长是偏好，完整性优先。</p>
+    <p x-show="aiBusy" class="text-sm text-indigo-300">正在处理，请稍候。关闭窗口不取消已发送的 API 请求；重新发起可能再次计费。</p>
+    <p x-show="!aiBusy" class="text-xs text-gray-400">AI 结果不会重新经过旧词表算法。恢复仅限 AI 应用后尚未编辑或重分句的结果。</p>
+    <p x-show="aiError" x-text="aiError" class="text-sm text-red-400 my-2" role="alert"></p>
+    <details x-show="aiDiagnosticSummary()" class="ai-diagnostics">
+      <summary>调用详情（耗时 / token）</summary>
+      <p x-text="aiDiagnosticSummary()" class="text-xs text-gray-400 my-2 break-words" role="status" aria-label="AI 调用诊断"></p>
+    </details>
+    <template x-if="aiPreview?.status==='ready' || aiPreview?.status==='applied'">
+      <div>
+        <p class="text-sm text-indigo-300 my-3" x-text="`原 ${aiPreview.before.length} 段 → 当前方案 ${aiPreview.candidate.length} 段；目标 ${aiPreview.target_duration} 秒`"></p>
+        <p class="text-xs text-gray-400 mb-3">新段号会变化，请按原段号定位。下方每组是同一段内容的前后对照；“移动边界”不等于整组并成一句。</p>
+        <template x-if="aiPreview.presentation">
+          <div>
+            <p class="text-xs text-indigo-300 mb-3" aria-label="AI 调整统计" x-text="`合并 ${aiPreview.presentation.counts.merge} 组 · 拆分 ${aiPreview.presentation.counts.split} 组 · 移动边界 ${aiPreview.presentation.counts.resegment} 组 · 未调整 ${aiPreview.presentation.counts.unchanged} 组`"></p>
+            <div class="ai-comparison-toolbar">
+              <label><input type="checkbox" x-model="aiOnlyChanges" /> 仅看调整</label>
+              <label>原段号 <input type="number" min="1" step="1" :max="aiPreview.before.length" x-model="aiLocateNumber" aria-label="定位原段号" @keydown.enter.prevent="locateAIOriginal()" /></label>
+              <button @click="locateAIOriginal()" class="bg-gray-700 rounded px-3 py-2" aria-label="定位原分句">定位</button>
+              <button @click="editAIPreview('undo')" :disabled="aiBusy || !aiPending || !aiPreview.can_undo" class="bg-gray-700 rounded px-3 py-2 disabled:opacity-40">撤销预览合并</button>
+              <button @click="editAIPreview('reset')" :disabled="aiBusy || !aiPending || !aiPreview.manual_adjusted" class="bg-gray-700 rounded px-3 py-2 disabled:opacity-40">恢复 AI 建议</button>
+            </div>
+            <p x-show="aiLocateError" x-text="aiLocateError" role="alert" class="text-xs text-red-400 mb-2"></p>
+            <p x-show="!aiComparisonRows.length" class="text-sm text-gray-400 my-3">没有边界调整，可以取消“仅看调整”查看全部。</p>
+            <div class="ai-comparison-scroll" aria-label="AI 分句对应对照">
+              <template x-for="row in aiComparisonRows" :key="row.id">
+                <article :id="`ai-comparison-${row.id}`" class="ai-comparison-row" :class="aiSelectedRow===row.id ? 'ai-comparison-selected' : ''" :data-original-numbers="aiNumbers(row.before)">
+                  <header><strong x-text="aiChangeLabel(row)"></strong><span x-text="`原第 ${aiNumbers(row.before)} 段 → 建议第 ${aiNumbers(row.candidate)} 段`"></span></header>
+                  <template x-for="(cut,i) in row.removed_boundaries" :key="'removed-'+i"><p class="ai-boundary-removed" x-text="`取消原第 ${cut.left_number}/${cut.right_number} 段切点：…${cut.left_text} ｜ ${cut.right_text}…`"></p></template>
+                  <template x-for="(cut,i) in row.added_boundaries" :key="'added-'+i"><p class="ai-boundary-added" x-text="`新切点（建议第 ${cut.left_number}/${cut.right_number} 段）：…${cut.left_text} ｜ ${cut.right_text}…`"></p></template>
+                  <div class="ai-comparison-columns">
+                    <div><h3>原分句</h3><template x-for="seg in row.before" :key="seg.number"><p><span class="ai-segment-location" x-text="`原第 ${seg.number} 段 · ${aiPreciseTime(seg.start)}–${aiPreciseTime(seg.end)}`"></span><span x-text="seg.text"></span></p></template></div>
+                    <div><h3 x-text="aiPreview.save_state==='saved' ? '当前已保存方案' : '当前预览方案（未保存）'"></h3><template x-for="seg in row.candidate" :key="seg.number"><div class="ai-candidate-card"><p><span class="ai-segment-location" x-text="`方案第 ${seg.number} 段 · ${aiPreciseTime(seg.start)}–${aiPreciseTime(seg.end)}`"></span><span x-text="seg.text"></span></p><div class="ai-candidate-actions"><button @click="playAIPreview(seg.number)" :disabled="aiBusy || aiPreview.save_state==='stale'" :aria-label="'试听方案第 ' + seg.number + ' 段'">试听</button><button x-show="aiPending && seg.number<aiPreview.candidate.length" @click="editAIPreview('merge',seg.number)" :disabled="aiBusy" :aria-label="'合并方案第 ' + seg.number + ' 段与下一段'">与下一段合并</button></div></div></template></div>
+                  </div>
+                </article>
+              </template>
+            </div>
+            <section x-show="aiPreview.presentation.warnings.length" class="ai-warning-list" aria-label="AI 文字问题位置">
+              <h3 class="font-semibold text-sm">文字疑点（仅提示，未修改）</h3>
+              <template x-for="(warning,i) in aiPreview.presentation.warnings" :key="i">
+                <article>
+                  <p class="text-xs text-gray-300" x-text="`原第 ${aiNumbers(warning.original_numbers)} 段 → 建议第 ${aiNumbers(warning.candidate_numbers)} 段 · ${aiPreciseTime(warning.start)}–${aiPreciseTime(warning.end)}`"></p>
+                  <p><strong x-text="warning.phrase"></strong> — <span x-text="warning.label"></span></p>
+                  <p class="text-xs text-gray-400 mt-1" x-text="warning.context"></p>
+                  <button @click="focusAIComparison(warning.row_id)" class="bg-gray-700 rounded px-3 py-2 text-xs mt-2" :aria-label="'定位文字疑点 ' + (i+1)">定位对应段</button>
+                  <details class="text-xs text-gray-400 mt-2"><summary>AI 原始说明</summary><p x-text="warning.reason"></p></details>
+                </article>
+              </template>
+            </section>
+          </div>
+        </template>
+        <template x-if="!aiPreview.presentation">
+          <div>
+            <p class="text-xs text-amber-400 mb-2" x-text="aiPreview.presentation_error || '旧预览暂无对应关系，请查看全文对照。'"></p>
+            <div class="ai-preview-grid">
+              <div><h3>原分句</h3><div class="ai-preview-list"><template x-for="(seg,i) in aiPreview.before" :key="i"><p><span x-text="`${i+1}. ${formatTime(seg.start)}–${formatTime(seg.end)} `"></span><span x-text="seg.text"></span></p></template></div></div>
+              <div><h3>AI 建议</h3><div class="ai-preview-list"><template x-for="(seg,i) in aiPreview.candidate" :key="i"><p><span x-text="`${i+1}. ${formatTime(seg.start)}–${formatTime(seg.end)} `"></span><span x-text="seg.text"></span></p></template></div></div>
+            </div>
+          </div>
+        </template>
+        <template x-for="(note,i) in aiPreview.notes" :key="i"><p class="text-xs text-gray-400 mt-2" x-text="note"></p></template>
+      </div>
+    </template>
+    <div x-show="aiAudioSegment>0" class="ai-preview-audio-box">
+      <p class="text-xs text-gray-400 mb-1" x-text="aiAudioBusy ? '正在准备试听…' : '试听方案第 ' + aiAudioSegment + ' 段（1.0 倍速，仅音频）'"></p>
+      <audio id="ai-preview-audio" controls preload="none"></audio>
+    </div>
+    <div class="flex flex-wrap gap-2 mt-4">
+      <button @click="startAIReview()" :disabled="aiBusy" class="bg-indigo-700 rounded px-3 py-2 text-sm disabled:opacity-40">发送全文校验</button>
+      <button @click="applyAIReview()" :disabled="aiBusy || !aiPending" class="bg-blue-600 rounded px-3 py-2 text-sm disabled:opacity-40">应用 AI 分句</button>
+      <button @click="applyAIReview(true)" :disabled="aiBusy || !aiRestoreAvailable" class="bg-gray-700 rounded px-3 py-2 text-sm disabled:opacity-40">恢复 AI 前分句</button>
+      <button @click="closeAIReview()" class="ml-auto bg-gray-700 rounded px-3 py-2 text-sm">关闭</button>
+    </div>
+  </section>
+</div>
+<script src="/static/text-editor.js"></script>
+<script src="/static/ai-review.js"></script>
   <script src="/static/player.js"></script>
 </body>
 </html>

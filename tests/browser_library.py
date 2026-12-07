@@ -95,6 +95,31 @@ def main():
                     assert not checkbox.is_checked()
                     assert page.locator('#library-scroll [data-file-key][draggable="true"]').count() == 0
                     page.wait_for_function('Alpine.$data(document.body).selectedFiles.length===0')
+                    # Folder-wide selection spans all pages, unlike Select Page.
+                    all_files = page.get_by_role('button', name='全选当前文件夹', exact=True)
+                    clear_files = page.get_by_role('button', name='全取消文件选择', exact=True)
+                    assert clear_files.is_disabled()
+                    all_files.click()
+                    page.wait_for_function('Alpine.$data(document.body).selectedFiles.length===101')
+                    assert all_files.is_disabled()
+                    page.get_by_role('button', name='下一页', exact=True).click()
+                    page.wait_for_function('Alpine.$data(document.body).libraryPage===2')
+                    assert page.locator('#library-scroll input[type=checkbox]:checked').count() == 25
+                    clear_files.click()
+                    page.wait_for_function('Alpine.$data(document.body).selectedFiles.length===0')
+                    assert page.locator('#library-scroll input[type=checkbox]:checked').count() == 0
+                    page.get_by_label('搜索文件', exact=True).fill('Lesson 001')
+                    page.wait_for_function('Alpine.$data(document.body).visibleLibraryItems.length===1 && Alpine.$data(document.body).libraryPage===1')
+                    all_files.click()
+                    page.wait_for_function('Alpine.$data(document.body).selectedFiles.length===1')
+                    clear_files.click()
+                    page.get_by_label('搜索文件', exact=True).fill('')
+                    page.wait_for_function('Alpine.$data(document.body).visibleLibraryItems.length===101 && Alpine.$data(document.body).selectedFiles.length===0')
+                    page.wait_for_function('Alpine.$data(document.body).libraryPage===1')
+                    # The direct-root bookmark may still remember page 2 from
+                    # the cross-page check. Reset it before the later archive
+                    # restore assertion expects Archive.wav on the first page.
+                    page.evaluate('Alpine.$data(document.body).setLibraryPage(1)')
                     # Native drag events with DataTransfer exercise real Alpine event handlers.
                     page.evaluate("""() => {
                       const source = document.querySelector('#library-scroll .library-drag-handle');
@@ -108,6 +133,10 @@ def main():
                     assert page.locator('#library-scroll').get_by_text('Archive.wav', exact=True).count() == 0
                     page.locator('[data-folder-path="BBC"] button').last.click()
                     page.wait_for_function("document.querySelectorAll('#library-scroll [data-file-key]').length===1")
+                    all_files.click()
+                    page.wait_for_function('Alpine.$data(document.body).selectedFiles.length===1')
+                    assert page.evaluate("Alpine.$data(document.body).selectedLibraryItems[0].name") == 'Archive.wav'
+                    clear_files.click()
                     page.locator('[data-folder-path="BBC"] button').first.click()
                     assert page.locator('[data-folder-path="BBC/2026"]').count() == 1
                     page.locator('[data-folder-path="BBC"] button').first.click()
@@ -144,7 +173,12 @@ def main():
                     page.set_viewport_size({"width": 390, "height": 844})
                     page.wait_for_timeout(150)
                     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'Mobile horizontal overflow'
-                    print('REAL_BROWSER_CHECKBOX_HITAREA_KEYBOARD_HANDLE_DRAG_ROOT_COUNTS_DELETE_RETURN_ARCHIVE_MOBILE_OK')
+                    assert all_files.is_visible() and clear_files.is_visible()
+                    all_files.click()
+                    page.wait_for_function('Alpine.$data(document.body).selectedFiles.length===101')
+                    clear_files.click()
+                    page.wait_for_function('Alpine.$data(document.body).selectedFiles.length===0')
+                    print('REAL_BROWSER_FOLDER_SELECT_ALL_CROSS_PAGE_FILTER_CLEAR_CHECKBOX_DRAG_ARCHIVE_MOBILE_OK')
                 finally:
                     browser.close()
         finally:
