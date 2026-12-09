@@ -6,7 +6,7 @@
   <title>Listener</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://unpkg.com/alpinejs@3.x.x/dist/cdn.min.js" defer></script>
-  <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="/static/style.css?v=20261208-sentence-card-1" />
 </head>
 <body class="bg-gray-950 text-gray-100 min-h-screen" x-data="app()" x-init="init()">
 
@@ -49,7 +49,7 @@
               class="player-file-name text-sm text-gray-400" x-text="currentFile"></span>
             <span id="player-file-location" role="tooltip" class="player-file-tooltip" x-text="currentFileLocation"></span>
           </div>
-          <button @click="closePlayer()"
+          <button @click="closePlayer(); switchTab('files')"
             class="text-xs text-gray-500 hover:text-red-400 shrink-0">✕ 关闭</button>
         </div>
 
@@ -105,6 +105,12 @@
             <div x-show="activeListeningRound.mode==='cloze' && !listeningReveal">
               <div class="cloze-heading">
                 <span>挖空 · 点击横线填写</span>
+                <label class="flex gap-2 items-center">挖空比例
+                  <select :value="activeClozeDifficulty" @change="setClozeDifficulty($event.target.value)" aria-label="挖空比例" class="bg-gray-800 rounded px-2 py-1 text-gray-100">
+                    <option value="easy">20%</option><option value="medium">40%</option><option value="hard">65%</option><option value="all">100%</option>
+                  </select>
+                </label>
+                <label class="flex gap-2 items-center"><input type="checkbox" :checked="clozeShowChinese" @change="toggleChinese(true)" aria-label="显示中文提示" />显示中文提示</label>
                 <span x-text="`${clozeCompletedCount} / ${clozeBlanks.length} 个空已填写`"></span>
               </div>
               <div class="cloze-exercise-scroll" aria-label="完整句子填词练习">
@@ -112,7 +118,7 @@
                 <template x-for="token in clozeTokens" :key="token.idx">
                   <span class="cloze-unit" :class="token.blank ? 'cloze-gap-unit' : 'cloze-word-unit'" :data-word-idx="token.idx">
                     <span class="cloze-punctuation" x-text="token.prefix"></span>
-                    <span x-show="!token.blank" class="cloze-visible-word" x-text="token.text"></span>
+                    <template x-if="!token.blank"><span class="cloze-visible-word" x-text="token.text"></span></template>
                     <span x-show="token.blank" class="cloze-gap" :class="currentClozeIdx===token.idx ? 'cloze-current' : ''">
                       <input x-show="token.blank && !clozeAnswersShown" :disabled="!token.blank" type="text" :value="token.answer" :data-cloze-idx="token.blank ? token.idx : null"
                         @input="editCloze(token.idx, $event.target.value)" @focus="focusCloze(token.idx)" @keydown.enter.prevent="enterCloze(token.idx)" @keydown="spaceCloze($event, token.idx)"
@@ -120,13 +126,14 @@
                         :style="`width: ${clozeWordWidth(token)}ch`"
                         :class="token.result==='correct' ? 'cloze-correct' : token.result==='wrong' ? 'cloze-wrong' : ''"
                         class="cloze-input" autocomplete="off" autocapitalize="none" spellcheck="false" />
-                      <span x-show="token.blank && clozeAnswersShown" class="cloze-answer-text" :style="`width: ${clozeWordWidth(token)}ch`" x-text="token.text"></span>
+                      <template x-if="token.blank && clozeAnswersShown"><span class="cloze-answer-text" :style="`width: ${clozeWordWidth(token)}ch`" x-text="token.text"></span></template>
                     </span>
                     <span class="cloze-punctuation" x-text="token.suffix"></span>
                   </span>
                 </template>
               </div>
               </div>
+              <p x-show="clozeShowChinese" x-text="segmentChinese(currentSegIdx)||'本句暂无翻译，请在普通播放页点击AI中文翻译生成。'" class="translation-text text-sm text-gray-400 mt-3" aria-label="挖空中文提示"></p>
               <details class="cloze-tools">
               <summary>填词工具 <span class="text-gray-500">· 提示 / 检查 / 查看答案</span></summary>
               <div class="cloze-navigation">
@@ -197,10 +204,16 @@
 
         <!-- 当前句显示（有分句数据时） -->
         <div x-show="segments.length > 0" class="mb-3">
-          <div class="bg-gray-800 rounded-xl p-5 text-center min-h-[80px] flex flex-col items-center justify-center">
-            <p class="text-xl leading-relaxed font-medium"
-               x-text="hideText ? '...' : (currentSegment?.text || '')"></p>
-            <p class="text-xs text-gray-500 mt-2"
+          <div class="sentence-card bg-gray-800 rounded-xl text-center">
+            <div class="sentence-card-scroll" tabindex="0" role="region" aria-label="当前句内容，长句可上下滚动"
+              x-effect="currentFile; currentSegIdx; $nextTick(() => { $el.scrollTop = 0 })">
+              <div class="sentence-card-content">
+                <p class="text-xl leading-relaxed font-medium"
+                   x-text="hideText ? '...' : (currentSegment?.text || '')"></p>
+                <p x-show="showChinese && !hideText" x-text="segmentChinese(currentSegIdx)||'本句暂无有效译文'" class="translation-text text-sm text-gray-400 mt-2" aria-label="当前句中文"></p>
+              </div>
+            </div>
+            <p class="sentence-card-count text-xs text-gray-500"
                x-text="repeatMode ? `第 ${currentSegIdx+1} / ${segments.length} 句 · 第 ${currentRepeat} / ${repeatCount === 0 ? '∞' : repeatCount} 次` : `第 ${currentSegIdx+1} / ${segments.length} 句`">
             </p>
           </div>
@@ -224,11 +237,15 @@
         </div>
 
         <!-- 播放按钮 -->
-        <div class="flex items-center justify-center mb-3">
+        <div class="flex items-center justify-center gap-5 mb-3">
+          <button @click="navigateFile(-1)" :disabled="!canNavigateFile(-1)" aria-label="上一文件"
+            title="按当前文件夹、筛选和排序切换" class="text-sm text-gray-300 px-3 py-2 rounded bg-gray-800 disabled:opacity-30">⏮ 上一文件</button>
           <button @click="togglePlay()"
             class="w-14 h-14 flex items-center justify-center bg-blue-600 hover:bg-blue-500 rounded-full text-2xl">
             <span x-text="playing ? '⏸' : '▶'"></span>
           </button>
+          <button @click="navigateFile(1)" :disabled="!canNavigateFile(1)" aria-label="下一文件"
+            title="按当前文件夹、筛选和排序切换" class="text-sm text-gray-300 px-3 py-2 rounded bg-gray-800 disabled:opacity-30">下一文件 ⏭</button>
         </div>
 
         <div class="normal-speed-controls flex flex-wrap items-center justify-center gap-2 mb-4" aria-label="普通播放变速控制">
@@ -257,7 +274,7 @@
         </div>
 
         <!-- 复读模式 + 次数 + 自动定位 -->
-        <div class="flex items-center justify-between mb-4 gap-2">
+        <div class="repeat-controls flex items-center justify-between mb-4 gap-2">
 
           <!-- 复读开关 -->
           <button @click="toggleRepeatMode()"
@@ -340,6 +357,8 @@
                 <span>↓</span><span>导出</span>
               </button>
               <button @click="openAIReview()" :disabled="transcribeStatus==='processing'" class="text-xs bg-indigo-700 hover:bg-indigo-600 px-2 py-1 rounded disabled:opacity-40">AI 校验分句</button>
+              <button @click="startTranslation()" :disabled="translationBusy || transcribeStatus==='processing'" class="text-xs bg-indigo-700 px-2 py-1 rounded disabled:opacity-40" x-text="translationBusy?'翻译中…':'AI中文翻译'"></button>
+              <label class="text-xs text-gray-400 flex gap-1 items-center"><input type="checkbox" :checked="showChinese" @change="toggleChinese()" aria-label="普通播放显示中文" />显示中文</label>
               <span class="text-xs text-gray-600 bg-gray-800 px-2 py-0.5 rounded-full" x-text="`${segments.length} 句`"></span>
             </div>
           </div>
@@ -356,6 +375,7 @@
                   x-text="idx+1"></span>
                 <div class="segment-text text-sm leading-relaxed flex-1 min-w-0">
                   <p x-text="hideText ? '···' : seg.text"></p>
+                  <p x-show="showChinese && !hideText" x-text="segmentChinese(idx)||'暂无有效译文'" class="translation-text text-xs text-gray-400 mt-1" :aria-label="'第 '+(idx+1)+' 句中文'"></p>
                   <span x-show="seg.text_edited" class="text-xs text-green-400">已手工修正</span>
                 </div>
                 <span class="text-xs shrink-0 font-mono tabular-nums"
@@ -373,6 +393,10 @@
           </div>
           <p x-show="copyMessage" x-text="copyMessage" role="status" aria-live="polite" class="text-xs mt-2" :class="copyFailed ? 'text-red-400' : 'text-green-400'"></p>
           <p x-show="textEditorMessage" x-text="textEditorMessage" role="status" class="text-xs text-green-400 mt-2"></p>
+          <p x-show="translationMessage" x-text="translationMessage" role="status" class="text-xs text-green-300 mt-2"></p>
+          <p x-show="translationError" x-text="translationError" role="alert" class="text-xs text-red-400 mt-2"></p>
+          <details x-show="translationUsage()" class="text-xs text-gray-500 mt-2"><summary>翻译调用详情</summary><p x-text="translationUsage()"></p></details>
+          <details class="text-xs text-gray-500 mt-2"><summary>中文翻译说明 / 重新翻译</summary><p>只保存中文，不改变英文、时间或填空答案。开关不调用API；改英文或分段后旧译文不套用。使用相同Key和模型，翻译关闭思考，原AI分句思考设置不变。输入上限约170KB、输出8192 token，失败不自动重试。</p><button @click="startTranslation(true)" :disabled="translationBusy" class="text-indigo-300 py-2">重新翻译全文（可能收费）</button></details>
         </div>
 
         </div>
@@ -713,13 +737,15 @@
           <label>远端端口<input type="number" min="1" max="65535" x-model.number="executionConfig.remote_port" aria-label="远端端口" class="block w-full bg-gray-700 rounded p-2 mt-1" /></label>
           <label>协议<select x-model="executionConfig.remote_scheme" aria-label="远端协议" class="block w-full bg-gray-700 rounded p-2 mt-1"><option value="http">HTTP</option><option value="https">HTTPS</option></select></label>
           <label>分句执行方式（默认本机）<select x-model="executionConfig.default_mode" aria-label="分句执行方式" class="block w-full bg-gray-700 rounded p-2 mt-1"><option value="local">本机</option><option value="remote">远端</option><option value="auto">自动（派发前回退）</option></select></label>
-          <label>计算并发数<input type="number" min="1" max="8" x-model.number="executionConfig.workers" aria-label="计算并发数" class="block w-full bg-gray-700 rounded p-2 mt-1" /></label>
+          <label>最大计算并发数<input type="number" min="1" max="8" x-model.number="executionConfig.workers" :disabled="!executionConfig.parallel_enabled" aria-label="计算并发数" class="block w-full bg-gray-700 rounded p-2 mt-1 disabled:opacity-40" /></label>
           <label>每任务CPU线程<input type="number" min="1" max="40" x-model.number="executionConfig.cpu_threads" aria-label="每任务CPU线程" class="block w-full bg-gray-700 rounded p-2 mt-1" /></label>
           <label>队列容量<input type="number" min="1" max="1000" x-model.number="executionConfig.max_pending" aria-label="计算队列容量" class="block w-full bg-gray-700 rounded p-2 mt-1" /></label>
           <label>媒体上限（MB）<input type="number" min="16" max="4096" x-model.number="executionConfig.max_media_mb" aria-label="媒体上限MB" class="block w-full bg-gray-700 rounded p-2 mt-1" /></label>
           <label>结果保留（小时）<input type="number" min="1" max="168" x-model.number="executionConfig.retention_hours" aria-label="计算结果保留小时" class="block w-full bg-gray-700 rounded p-2 mt-1" /></label>
         </div>
         <label class="text-xs flex gap-2"><input type="checkbox" x-model="executionConfig.receive_enabled" /> 允许其他Listener提交计算任务（免授权）</label>
+        <label class="text-xs flex gap-2"><input type="checkbox" x-model="executionConfig.parallel_enabled" aria-label="开启本机并行识别" /> 开启本机并行识别（默认关闭）</label>
+        <p class="text-xs text-gray-400">关闭时只识别一个文件，其余任务留在队列，不反复领取等待资源。远端派发/状态查询独立，不受本机并行开关限制。</p>
         <p class="text-xs text-gray-400">点击「保存执行设置」才生效，所有浏览器共用。只影响新提交或重试的任务，已排队/已派发任务保持原执行位置。模型和分句参数重试时仍沿用原任务。</p>
         <p class="text-xs text-amber-300">建议109计算并发1；R720先2、每任务4–8线程，确认内存后再增加。40个vCPU不代表可同时运行40个模型。计算资源/容量需空闲时修改；改远端地址只影响新任务，不迁移已派发任务。</p>
         <p x-show="executionError" x-text="executionError" role="alert" class="text-xs text-red-400"></p>
@@ -1008,13 +1034,6 @@
               <button @click="listeningDraft.auto_next=true" :class="listeningDraft.auto_next ? 'ring-1 ring-orange-400 text-orange-300' : 'text-gray-400'" class="bg-gray-800 rounded py-3 text-sm">自动下一句</button>
             </div>
           </div>
-          <div>
-            <label class="text-sm block mb-2" for="cloze-difficulty">挖空难度</label>
-            <select id="cloze-difficulty" x-model="listeningDraft.difficulty" class="bg-gray-800 rounded p-3 w-full text-sm">
-              <option value="easy">简单（约 20% 单词）</option><option value="medium">中等（约 40% 单词）</option><option value="hard">困难（约 65% 单词）</option>
-              <option value="all">全部挖空（100%，仅保留标点）</option>
-            </select>
-          </div>
           <label class="flex items-center gap-3 text-sm">句间停顿（秒）
             <input x-model.number="listeningDraft.sentence_pause" type="number" min="0" max="30" step="0.5" class="plan-number" aria-label="精听句间停顿" />
           </label>
@@ -1109,7 +1128,7 @@
    <script src="/static/jobs-ui.js"></script>
    <script src="/static/execution-ui.js"></script>
   <script src="/static/normal-progress.js"></script>
-  <script src="/static/intensive.js"></script>
+<script src="/static/intensive.js?v=20261207-cloze-1"></script>
 <div x-show="aiOpen" x-cloak class="text-editor-backdrop" @keydown.escape.stop="closeAIReview()">
   <section role="dialog" aria-modal="true" aria-labelledby="ai-review-title" class="text-editor-dialog ai-review-dialog">
     <h2 id="ai-review-title" class="text-lg font-semibold">AI 校验分句</h2>
@@ -1193,6 +1212,7 @@
 </div>
 <script src="/static/text-editor.js"></script>
 <script src="/static/ai-review.js"></script>
-  <script src="/static/player.js"></script>
+<script src="/static/translation-ui.js"></script>
+  <script src="/static/player.js?v=20261208-file-navigation-1"></script>
 </body>
 </html>

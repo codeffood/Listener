@@ -1,7 +1,7 @@
 function executionUI() {
   return {
     executionConfig: {node_name:'Listener',receive_enabled:false,remote_name:'R720',remote_host:'',remote_port:19080,
-      remote_scheme:'http',default_mode:'local',workers:1,cpu_threads:4,max_pending:128,max_media_mb:1024,retention_hours:24},
+      remote_scheme:'http',default_mode:'local',parallel_enabled:false,workers:1,cpu_threads:4,max_pending:128,max_media_mb:1024,retention_hours:24},
     executionBusy:false,executionError:'',executionMessage:'',_executionNodeId:'',
     async loadExecutionConfig() {
       try {

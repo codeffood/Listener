@@ -105,6 +105,8 @@ def ensure_ai_idle():
             continue
         record = json.loads(path.read_text(encoding='utf-8'))
         assert record.get('status') != 'processing', 'AI 校验仍在处理，请等待完成后再部署'
+    for path in (DATA/'translation-requests').glob('*.json'):
+        assert json.loads(path.read_text(encoding='utf-8')).get('status')!='processing', '中文翻译仍在处理，请等待完成后再部署'
 
 
 def main():
@@ -170,6 +172,11 @@ assert c.get('/api/jobs').status_code==200
 assert c.get('/static/jobs-ui.js').status_code==200
 assert c.get('/static/execution-ui.js').status_code==200
 assert c.get('/api/execution/config').json()['default_mode']=='local'
+assert c.get('/api/execution/config').json()['parallel_enabled'] is False
+assert c.get('/static/translation-ui.js').status_code==200
+assert '/api/ai/translations' in c.get('/openapi.json').json()['paths']
+assert '显示中文提示' in c.get('/').text
+assert 'AI中文翻译' in c.get('/').text
 assert not c.get('/api/compute/info').json()['receive_enabled']
 assert '/api/compute/tasks' in c.get('/openapi.json').json()['paths']
 assert '/api/jobs/bulk' in c.get('/openapi.json').json()['paths']

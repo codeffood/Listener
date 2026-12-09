@@ -23,6 +23,7 @@ from core.jobs import JobQueue
 def main():
     with tempfile.TemporaryDirectory(prefix='listener-jobs-test-') as temporary, ExitStack() as stack:
         root = Path(temporary)
+        stack.enter_context(patch('core.execution.NODE_PATH', root / 'node.json'))
         uploads, archive = root / 'uploads', root / 'archive'
         uploads.mkdir(); archive.mkdir()
         library = root / 'library.json'

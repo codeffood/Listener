@@ -24,6 +24,7 @@ from core.ai_review import ReviewAnswer, ReviewError
 def main():
     with tempfile.TemporaryDirectory(prefix='listener-ai-browser-') as temporary, ExitStack() as stack:
         root=Path(temporary); uploads=root/'uploads'; archive=root/'archive'; nas=root/'nas'
+        stack.enter_context(patch('core.execution.NODE_PATH', root/'node.json'))
         for p in (uploads,archive,nas):p.mkdir()
         original=sample(); cache=uploads/'lesson.json'; cache.write_text(json.dumps(original))
         with wave.open(str(uploads/'lesson.wav'),'wb') as wav:

@@ -258,6 +258,7 @@ function aiReviewUI() {
         this._pause(); this._seekToken++; this.currentRepeat = 1;
         this._clearClipCache(); this.resetIntensiveSession();
         this.segments = result.segments; this.currentSegIdx = 0; this.transcribeStatus = 'done';
+        this.loadTranslations();
         this.highlightNormalPosition();
         if (this.intensiveMode && this.activeListeningRound.mode === 'cloze') this.prepareCloze();
         this.aiPreview = restore ? null : result.review || { ...this.aiPreview, status: 'applied', save_state: 'saved' };

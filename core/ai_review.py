@@ -122,7 +122,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def call_deepseek(payload, config, key):
+def call_deepseek(payload, config, key, system_prompt=SYSTEM_PROMPT):
     from core.ai_config import validate_config
     if not key:
         raise ReviewError('请先在设置中保存 DeepSeek API Key')
@@ -133,7 +133,7 @@ def call_deepseek(payload, config, key):
     diagnostics = {'thinking': config['thinking'], 'reasoning_effort': config['reasoning_effort'],
                    'max_tokens': config['max_tokens'], 'timeout': config['timeout']}
     body = json.dumps({'model': config['model'], 'messages': [
-        {'role': 'system', 'content': SYSTEM_PROMPT},
+        {'role': 'system', 'content': system_prompt},
         {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}],
         'response_format': {'type': 'json_object'}, 'max_tokens': config['max_tokens'],
         'thinking': {'type': config['thinking']},

@@ -23,6 +23,7 @@ function intensiveUI() {
     clozeChecked: false,
     clozeAnswersShown: false,
     currentClozeIdx: -1,
+    clozeDifficulty: null, // null inherits the existing shared plan's setting
     _listeningPending: null,
     _beforeIntensiveRepeat: false,
 
@@ -36,6 +37,10 @@ function intensiveUI() {
         this.listeningPlan = plan;
         this.listeningPlanError = '';
       } catch (error) { this.listeningPlanError = error.message; }
+      try {
+        const saved = localStorage.getItem('listener.cloze-difficulty.v1');
+        if (['easy', 'medium', 'hard', 'all'].includes(saved)) this.clozeDifficulty = saved;
+      } catch { /* Keep the current session usable without browser storage. */ }
     },
 
     validateListeningPlan(plan) {
@@ -73,7 +78,11 @@ function intensiveUI() {
         : Math.min(10, Math.max(1, Math.round(value)));
     },
 
-    resetListeningDraft() { this.listeningDraft = defaultListeningPlan(); },
+    resetListeningDraft() {
+      const difficulty = this.listeningDraft.difficulty;
+      this.listeningDraft = defaultListeningPlan();
+      this.listeningDraft.difficulty = difficulty;
+    },
 
     async saveListeningPlan() {
       if (this.listeningPlanBusy) return;
@@ -259,7 +268,16 @@ function intensiveUI() {
       return String(value).normalize('NFKC').replace(/[’‘]/g, "'").toLocaleLowerCase().trim();
     },
 
-    prepareCloze() {
+    get activeClozeDifficulty() { return this.clozeDifficulty || this.listeningPlan.difficulty; },
+
+    setClozeDifficulty(value) {
+      if (!['easy', 'medium', 'hard', 'all'].includes(value) || value === this.activeClozeDifficulty) return;
+      this.clozeDifficulty = value;
+      try { localStorage.setItem('listener.cloze-difficulty.v1', value); } catch { /* Session only. */ }
+      this.prepareCloze(true);
+    },
+
+    prepareCloze(preserveAnswers = false) {
       const text = this.currentSegment?.text || '';
       // One whitespace-delimited word = one visual unit. Prefix/suffix
       // punctuation stays attached and never becomes a separate input.
@@ -268,8 +286,8 @@ function intensiveUI() {
         return { idx, raw, prefix: match ? match[1] : '', text: match ? match[2] : raw,
           suffix: match ? match[3] : '', word: !!match };
       });
-      const candidates = parts.filter(part => part.word && (this.listeningPlan.difficulty === 'all' || /[A-Za-z]/.test(part.text)));
-      const ratio = { easy: 0.2, medium: 0.4, hard: 0.65, all: 1 }[this.listeningPlan.difficulty];
+      const candidates = parts.filter(part => part.word && (this.activeClozeDifficulty === 'all' || /[A-Za-z]/.test(part.text)));
+      const ratio = { easy: 0.2, medium: 0.4, hard: 0.65, all: 1 }[this.activeClozeDifficulty];
       const count = Math.max(1, Math.round(candidates.length * ratio));
       // Deterministic, evenly distributed blanks: repeat listening keeps the
       // same exercise, rather than randomly moving gaps as audio plays.
@@ -278,8 +296,10 @@ function intensiveUI() {
         blankIndices.add(candidates[Math.min(candidates.length - 1, Math.floor((i + 0.5) * candidates.length / count))].idx);
       }
       let blankNumber = 0;
+      const previous = preserveAnswers ? this.clozeTokens : [];
       this.clozeTokens = parts.map(part => ({ ...part, blank: blankIndices.has(part.idx),
-        blankNumber: blankIndices.has(part.idx) ? ++blankNumber : 0, answer: '', result: '', hinted: false }));
+        blankNumber: blankIndices.has(part.idx) ? ++blankNumber : 0,
+        answer: previous[part.idx]?.raw === part.raw ? previous[part.idx].answer : '', result: '', hinted: false }));
       this.clozeChecked = false;
       this.clozeFeedback = '';
       this.clozeAnswersShown = false;
@@ -335,7 +355,7 @@ function intensiveUI() {
 
     clearClozeAnswers() {
       this.pauseForCloze();
-      for (const token of this.clozeBlanks) { token.answer = ''; token.result = ''; token.hinted = false; }
+      for (const token of this.clozeTokens) { token.answer = ''; token.result = ''; token.hinted = false; }
       this.clozeChecked = false;
       this.clozeFeedback = '';
       this.clozeAnswersShown = false;

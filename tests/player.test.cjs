@@ -65,6 +65,7 @@ async function setup(storage = new Map()) {
   vm.runInContext(readFileSync(join(__dirname, '..', 'frontend', 'intensive.js'), 'utf8'), context);
   vm.runInContext(readFileSync(join(__dirname, '..', 'frontend', 'text-editor.js'), 'utf8'), context);
   vm.runInContext(readFileSync(join(__dirname, '..', 'frontend', 'ai-review.js'), 'utf8'), context);
+  vm.runInContext(readFileSync(join(__dirname, '..', 'frontend', 'translation-ui.js'), 'utf8'), context);
   vm.runInContext(readFileSync(join(__dirname, '..', 'frontend', 'player.js'), 'utf8'), context);
   const player = context.app();
   player.$nextTick = handler => handler();
@@ -98,6 +99,37 @@ test('AI settings key uses isolated endpoint, never normal settings, and clears 
   assert.equal(player.aiConfig.has_api_key, true);
   assert.equal(player.settings.api_key, undefined);
   assert.ok(!JSON.stringify(player.aiConfig).includes('secret-test'));
+});
+
+test('Chinese switches are independent, persisted, and do not touch playback, answers or API', async () => {
+  const storage=new Map();const {player,context}=await setup(storage);
+  context.fetch=()=>{throw new Error('Display switch must not request API');};
+  player.playing=true;player.clozeTokens=[{answer:'kept'}];
+  assert.equal(player.showChinese,false);assert.equal(player.clozeShowChinese,false);
+  player.toggleChinese(true);assert.equal(player.clozeShowChinese,true);assert.equal(player.showChinese,false);
+  player.toggleChinese();assert.equal(player.showChinese,true);
+  assert.equal(player.playing,true);assert.equal(player.clozeTokens[0].answer,'kept');
+  const reopened=await setup(storage);assert.equal(reopened.player.showChinese,true);assert.equal(reopened.player.clozeShowChinese,true);
+});
+
+test('Chinese source matching refuses stale English and ignores late response from another file', async () => {
+  const {player,context}=await setup();player.segments[0].text='Original.';
+  player.translationSource=['Original.'];player.translationRows=['原文。'];
+  assert.equal(player.segmentChinese(0),'原文。');player.segments[0].text='Edited.';assert.equal(player.segmentChinese(0),'');
+  let resolve;context.fetch=()=>new Promise(done=>{resolve=done;});
+  const pending=player.loadTranslations();player._stopAll();player.currentFile='another.wav';
+  resolve({ok:true,json:async()=>({source_texts:['Edited.'],translations:['旧中文']})});await pending;
+  assert.equal(player.translationRows.length,0);
+});
+
+test('translation cancellation sends nothing and cached response never asks for re-recognition', async () => {
+  const {player,context}=await setup();player.segments[0].text='First.';
+  context.confirm=()=>false;context.fetch=()=>{throw new Error('Cancelled translation must not send');};
+  await player.startTranslation();assert.equal(player.translationBusy,false);
+  context.confirm=()=>true;let sent;
+  context.fetch=async(url,opt)=>{sent={url,body:JSON.parse(opt.body)};return {ok:true,json:async()=>({status:'cached',source_texts:['First.'],translations:['第一。']})};};
+  await player.startTranslation();assert.equal(sent.url,'/api/ai/translations');assert.equal(sent.body.force,false);
+  assert.equal(player.segmentChinese(0),'第一。');assert.ok(player.translationMessage.includes('没有再次调用'));
 });
 
 test('submission delegates execution choice to saved server config, without a modal or stale browser override', async () => {
@@ -480,6 +512,64 @@ test('video normal speed updates rendered picture and sound without double stret
   assert.equal(player._clipVideo.paused, true);
 });
 
+test('playlist continues from start across local and NAS entries, matches NAS identity and stops at end', async () => {
+  const {player, audio} = await setup();
+  player.repeatMode = false;
+  player.libraryItems = [{type:'nas',nas_idx:0,path:'/same.mp3'}, {type:'nas',nas_idx:1,path:'/same.mp3'}, {type:'local',name:'last.mp3'}];
+  player._currentNasIdx=1; player._currentNasPath='/same.mp3'; player.currentFile='same.mp3';
+  await player._playNextTrack(false);
+  assert.equal(player.currentFile,'last.mp3'); assert.equal(player.playing,true); assert.equal(audio.paused,false);
+  assert.equal(player._normalRestoreTime,0);
+  player._pause(); await player._playNextTrack(false); assert.equal(player.playing,false); assert.equal(player.currentFile,'last.mp3');
+  await player._playNextTrack(true); assert.equal(player._currentNasIdx,0); assert.equal(player._currentNasPath,'/same.mp3'); assert.equal(player.playing,true);
+});
+
+test('playlist does not start stale asynchronous open after user pauses or opens another file', async () => {
+  const {player,context,audio}=await setup();
+  player.repeatMode=false; player.libraryItems=[{type:'local',name:'example.mp3'},{type:'local',name:'next.mp3'}];
+  let resolve;
+  context.fetch=(url)=>url.includes('next.mp3/status') ? new Promise(done=>{resolve=done;}) : Promise.resolve({ok:true,json:async()=>[]});
+  const pending=player._playNextTrack(false);
+  player._pause();
+  resolve({ok:true,json:async()=>({status:'done',segments:[]})}); await pending;
+  assert.equal(player.playing,false); assert.equal(audio.paused,true);
+  assert.equal(player.currentFile,'next.mp3');
+});
+
+test('manual previous and next use sorted folder and search across pages, preserve playing state and start from zero', async () => {
+  const {player,audio}=await setup();
+  player.repeatMode=false; player.libraryFolder='BBC'; player.librarySort='asc'; player.librarySearch='lesson'; player.libraryPageSize=1;
+  player.libraryItems=[{type:'local',name:'lesson B.mp3',library_folder:'BBC'},
+    {type:'local',name:'lesson A.mp3',library_folder:'BBC'},
+    {type:'local',name:'lesson C.mp3',library_folder:'Other'},
+    {type:'local',name:'other.mp3',library_folder:'BBC'}];
+  player.currentFile='lesson A.mp3'; player._currentNasIdx=null;
+  assert.equal(player.canNavigateFile(-1),false); assert.equal(player.canNavigateFile(1),true);
+  await player.navigateFile(1);
+  assert.equal(player.currentFile,'lesson B.mp3'); assert.equal(player.playing,false); assert.equal(audio.paused,true);
+  assert.equal(player.canNavigateFile(1),false); assert.equal(player.canNavigateFile(-1),true);
+  player.playing=true; audio.paused=false;
+  await player.navigateFile(-1);
+  assert.equal(player.currentFile,'lesson A.mp3'); assert.equal(player.playing,true); assert.equal(audio.paused,false);
+  assert.equal(player._normalRestoreTime,0);
+  player.currentFile='not-in-list.mp3'; assert.equal(player.canNavigateFile(-1),false); assert.equal(player.canNavigateFile(1),false);
+});
+
+test('manual file navigation identifies matching NAS and cancels pending autoplay on close', async () => {
+  const {player,context,audio}=await setup();
+  player.libraryItems=[{type:'nas',nas_idx:0,path:'/same.mp3',name:'same.mp3'},
+    {type:'nas',nas_idx:1,path:'/same.mp3',name:'same.mp3'}];
+  player._currentNasIdx=0; player._currentNasPath='/same.mp3'; player.currentFile='same.mp3';
+  player.repeatMode=false; player.playing=true;
+  let resolve; context.fetch=(url)=>url==='/api/webdav/nas/transcribe/status' ? new Promise(done=>{resolve=done;}) : Promise.resolve({ok:true,json:async()=>[]});
+  const pending=player.navigateFile(1);
+  assert.equal(player._currentNasIdx,1); assert.equal(player._fileNavBusy,true);
+  player.closePlayer(); player.switchTab('files');
+  resolve({ok:true,json:async()=>({status:'done',segments:[]})}); await pending;
+  assert.equal(player.tab,'files'); assert.equal(player.currentFile,''); assert.equal(player.playing,false); assert.equal(audio.paused,true);
+  assert.equal(player._fileNavBusy,false);
+});
+
 test('safe sentence start cannot include previous speech', async () => {
   const { player } = await setup();
   assert.equal(player._segStart(player.segments[1]), 3.1);
@@ -497,6 +587,7 @@ test('manual text correction persists shared text and rebuilds cloze without cha
   const before = player.segments[0];
   let payload;
   context.fetch = async (url, options) => {
+    if(url==='/api/ai/translations/status')return {ok:true,json:async()=>({source_texts:player.segments.map(s=>s.text),translations:player.segments.map(()=> '')})};
     payload = JSON.parse(options.body);
     assert.equal(url, '/api/segments/text');
     assert.equal(options.method, 'PATCH');
@@ -570,6 +661,7 @@ test('restore original submits to NAS identity without rewriting cloze rules', a
   context.confirm = () => true;
   let payload;
   context.fetch = async (url, options) => {
+    if(url==='/api/ai/translations/status')return {ok:true,json:async()=>({source_texts:player.segments.map(s=>s.text),translations:player.segments.map(()=> '')})};
     payload = JSON.parse(options.body);
     return { ok: true, json: async () => ({ segment: { ...player.segments[0], text: 'Original original.', text_edited: false } }) };
   };
@@ -999,6 +1091,24 @@ test('cloze is deterministic, preserves punctuation and normalizes apostrophes w
   assert.equal(player.playing, false);
   assert.ok(player.clozeTokens.filter(t => t.blank).every(t => t.result === 'correct'));
   assert.equal(player.normalizeCloze(' I’M '), "i'm");
+});
+
+test('changing cloze difficulty preserves attempts and active playback without changing shared plan', async () => {
+  const storage=new Map(); const {player}=await setup(storage);
+  player.segments[0].text='One two three four five six seven eight nine ten.';
+  player.intensiveMode=true; player.listeningRoundIdx=1; player.prepareCloze();
+  player.playing=true; player._clipAudio.paused=false;
+  player.setClozeDifficulty('all');
+  assert.equal(player.clozeBlanks.length,10);
+  player.editCloze(0,'first attempt'); player.editCloze(1,'second attempt');
+  player.setClozeDifficulty('easy'); assert.equal(player.clozeTokens[0].answer,'first attempt');
+  player.setClozeDifficulty('all'); assert.equal(player.clozeBlanks[0].answer,'first attempt'); assert.equal(player.clozeBlanks[1].answer,'second attempt');
+  assert.equal(player.playing,true); assert.equal(player._clipAudio.paused,false);
+  assert.equal(player.listeningPlan.difficulty,'medium');
+  assert.equal(storage.get('listener.cloze-difficulty.v1'),'all');
+  player.setClozeDifficulty('easy'); player.clearClozeAnswers(); player.setClozeDifficulty('all');
+  assert.ok(player.clozeBlanks.every(t=>t.answer===''));
+  assert.equal((await setup(storage)).player.activeClozeDifficulty,'all');
 });
 
 test('focus, typing, Space and Enter navigation preserve audio and repeat-gap scheduling', async () => {

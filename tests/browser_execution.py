@@ -77,6 +77,7 @@ def main():
                     page.get_by_label('本节点名称',exact=True).fill('109')
                     page.get_by_label('远端IP或域名',exact=True).fill('192.168.100.44')
                     page.get_by_label('远端端口',exact=True).fill('29080')
+                    page.get_by_label('开启本机并行识别',exact=True).check()
                     page.get_by_label('计算并发数',exact=True).fill('2')
                     page.get_by_label('每任务CPU线程',exact=True).fill('8')
                     page.get_by_label('分句执行方式',exact=True).select_option('remote')

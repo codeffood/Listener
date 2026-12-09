@@ -27,6 +27,7 @@ from main import app
 def main():
     with tempfile.TemporaryDirectory(prefix="listener-browser-") as temporary, ExitStack() as stack:
         root = Path(temporary)
+        stack.enter_context(patch('core.execution.NODE_PATH', root / 'node.json'))
         uploads, archive, cache = root / "uploads", root / "archive", root / "cache/nas"
         for directory in (uploads, archive, cache):
             directory.mkdir(parents=True)

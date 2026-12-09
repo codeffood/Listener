@@ -48,6 +48,8 @@ def idle():
     for p in (DATA / 'ai-reviews').glob('*.json'):
         if not p.name.startswith('history-'):
             assert json.loads(p.read_text()).get('status') != 'processing', 'AI request still active'
+    for p in (DATA/'translation-requests').glob('*.json'):
+        assert json.loads(p.read_text()).get('status')!='processing', 'Translation still active'
 
 
 def healthy():

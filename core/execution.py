@@ -14,7 +14,7 @@ NODE_PATH = Path('data/execution-node.json')
 MODELS = ('tiny.en', 'base.en', 'small.en', 'medium.en')
 DEFAULTS = {'node_name': 'Listener', 'receive_enabled': False, 'remote_name': 'R720',
     'remote_host': '', 'remote_port': 19080, 'remote_scheme': 'http', 'default_mode': 'local',
-    'workers': 1, 'cpu_threads': 4, 'max_pending': 128, 'max_media_mb': 1024, 'retention_hours': 24}
+    'parallel_enabled': False, 'workers': 1, 'cpu_threads': 4, 'max_pending': 128, 'max_media_mb': 1024, 'retention_hours': 24}
 LOCK = threading.RLock()
 
 
@@ -43,7 +43,7 @@ def validate(config):
     result['remote_host'] = host
     if result['remote_scheme'] not in ('http', 'https') or result['default_mode'] not in ('local', 'remote', 'auto'):
         raise ValueError('执行方式或协议无效')
-    if type(result['receive_enabled']) is not bool:
+    if type(result['receive_enabled']) is not bool or type(result['parallel_enabled']) is not bool:
         raise ValueError('接收开关无效')
     for key, low, high in [('remote_port', 1, 65535), ('workers', 1, 8), ('cpu_threads', 1, 40),
                           ('max_pending', 1, 1000), ('max_media_mb', 16, 4096), ('retention_hours', 1, 168)]:
@@ -63,6 +63,11 @@ def save_config(config):
         result = validate(config)
         write_json(CONFIG_PATH, result)
         return result
+
+
+def effective_workers(config=None):
+    config = config or load_config()
+    return config['workers'] if config['parallel_enabled'] else 1
 
 
 def node_id():
@@ -102,13 +107,13 @@ class ResourcePool:
 
     def acquire(self):
         with self.condition:
-            while self.active >= load_config()['workers']:
+            while self.active >= effective_workers():
                 self.condition.wait(.5)
             self.active += 1
 
     def try_acquire(self):
         with self.condition:
-            if self.active >= load_config()['workers']:
+            if self.active >= effective_workers():
                 return False
             self.active += 1
             return True

@@ -10,7 +10,7 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form
 from pydantic import BaseModel, ConfigDict, Field
 
-from core.execution import load_config, protocol_info, node_id, nas_fingerprint, MODELS
+from core.execution import load_config, protocol_info, node_id, nas_fingerprint, MODELS, effective_workers
 from core.storage import write_json
 
 router = APIRouter(prefix='/api/compute', tags=['compute'])
@@ -80,7 +80,8 @@ def info():
     config = load_config()
     from api.jobs import queue
     return {**protocol_info(), 'node_id': node_id(), 'node_name': config['node_name'],
-            'receive_enabled': config['receive_enabled'], 'workers': config['workers'],
+            'receive_enabled': config['receive_enabled'], 'workers': effective_workers(config),
+            'parallel_enabled': config['parallel_enabled'],
             'models': MODELS, 'queued':queue.report()['counts'].get('queued',0), 'nas_sources': {str(i):nas_fingerprint(nas)
                 for i,nas in enumerate(load_settings().get('nas_list', []))}}
 

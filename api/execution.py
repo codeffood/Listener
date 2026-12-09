@@ -16,7 +16,7 @@ def update(value: dict):
     try:
         from core.execution import validate
         previous=load_config();candidate=validate(value)
-        resource_keys=('workers','cpu_threads','max_pending','max_media_mb','retention_hours')
+        resource_keys=('parallel_enabled','workers','cpu_threads','max_pending','max_media_mb','retention_hours')
         if queue.report()['active'] and any(previous[k]!=candidate[k] for k in resource_keys):
             raise HTTPException(409,'任务仍在运行，请完成/取消后修改计算资源和容量')
         return save_config(candidate)

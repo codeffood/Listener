@@ -23,6 +23,7 @@ from main import app
 def main():
     with tempfile.TemporaryDirectory(prefix='listener-normal-') as temporary, ExitStack() as stack:
         root = Path(temporary)
+        stack.enter_context(patch('core.execution.NODE_PATH', root / 'node.json'))
         uploads, archive, cache = root / 'uploads', root / 'archive', root / 'cache/nas'
         for directory in (uploads, archive, cache): directory.mkdir(parents=True)
         library = root / 'library.json'
@@ -146,6 +147,43 @@ def main():
                     assert page.evaluate('Alpine.$data(document.body)._clipAudio.playbackRate') == 1
                     page.get_by_role('button', name='普通播放', exact=True).click()
                     assert page.evaluate('Alpine.$data(document.body)._audio.playbackRate') == 0.75
+                    # A fixed card must remain stable for short and very long
+                    # bilingual sentences on mobile, tablet and desktop. Scroll
+                    # both to the beginning and end, then verify a sentence
+                    # switch resets its internal scroll without moving controls.
+                    long_en = ('A very long sentence for listening practice, with meaningful content. ' * 20) + 'Final English ending.'
+                    long_zh = ('这是用于测试的较长中文译文。' * 30) + '中文结尾。'
+                    for width, height in ((360, 780), (390, 844), (768, 1024), (1024, 768), (1440, 900)):
+                        page.set_viewport_size({'width': width, 'height': height})
+                        page.evaluate('''() => {const s=Alpine.$data(document.body);
+                            s._pause();s.currentSegIdx=0;s.hideText=false;s.showChinese=false;
+                            s.segments[0].text='A short sentence.';}''')
+                        page.wait_for_timeout(150)
+                        card = page.locator('.sentence-card')
+                        scroll = page.get_by_label('当前句内容，长句可上下滚动', exact=True)
+                        before = card.bounding_box()
+                        button = page.locator('button[\\@click="togglePlay()"]:visible')
+                        button_y = button.bounding_box()['y']
+                        page.evaluate('''([en,zh]) => {const s=Alpine.$data(document.body);
+                            s.segments[0].text=en;s.translationSource=[en];s.translationRows=[zh];s.showChinese=true;}''', [long_en, long_zh])
+                        page.wait_for_timeout(150)
+                        after = card.bounding_box()
+                        assert abs(before['height']-after['height']) < 1, (width, before, after)
+                        assert abs(button.bounding_box()['y']-button_y) < 1, width
+                        overflow = page.evaluate('''() => Array.from(document.querySelectorAll('body *')).filter(el=>{
+                            const r=el.getBoundingClientRect(); return r.width && r.right>innerWidth+1 && getComputedStyle(el).position!=='fixed';
+                        }).slice(0,12).map(el=>({tag:el.tagName,cls:el.className,right:el.getBoundingClientRect().right}))''')
+                        assert page.evaluate('document.documentElement.scrollWidth<=innerWidth'), (width, overflow)
+                        metrics = scroll.evaluate('el=>({top:el.scrollTop, max:el.scrollHeight-el.clientHeight, text:el.innerText})')
+                        assert metrics['max'] > 20 and metrics['top'] == 0, (width, metrics)
+                        assert 'A very long sentence' in metrics['text'] and '中文结尾。' in metrics['text']
+                        scroll.evaluate('el=>el.scrollTop=el.scrollHeight')
+                        assert scroll.evaluate('el=>Math.abs(el.scrollHeight-el.clientHeight-el.scrollTop)<2')
+                        assert page.locator('.sentence-card-count').is_visible()
+                        page.evaluate('Alpine.$data(document.body).currentSegIdx=1')
+                        page.wait_for_function("document.querySelector('.sentence-card-scroll').scrollTop===0")
+                    page.evaluate('''texts => {const s=Alpine.$data(document.body);s.segments[0].text=texts[0];
+                        s.segments[1].text=texts[1];s.showChinese=false;s.currentSegIdx=0;}''', [segments[0]['text'], segments[1]['text']])
                     page.set_viewport_size({'width': 390, 'height': 844})
                     page.wait_for_timeout(150)
                     title.focus()

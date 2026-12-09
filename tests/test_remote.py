@@ -164,7 +164,7 @@ class RemoteTests(unittest.TestCase):
 
     def test_compute_budget_nonblocking_enforces_node_local_limit(self):
         pool=execution.ResourcePool()
-        execution.save_config({**self.config,'workers':2})
+        execution.save_config({**self.config,'workers':2,'parallel_enabled':True})
         self.assertTrue(pool.try_acquire());self.assertTrue(pool.try_acquire());self.assertFalse(pool.try_acquire())
         pool.release();self.assertTrue(pool.try_acquire());pool.release();pool.release()
 

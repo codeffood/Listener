@@ -23,6 +23,7 @@ from test_video import create_video
 def main():
     with tempfile.TemporaryDirectory(prefix='listener-video-') as temporary, ExitStack() as stack:
         root = Path(temporary)
+        stack.enter_context(patch('core.execution.NODE_PATH', root / 'node.json'))
         uploads, archive, cache = root / 'uploads', root / 'archive', root / 'cache/nas'
         for directory in (uploads, archive, cache): directory.mkdir(parents=True)
         create_video(uploads / 'sample.video.mp4', duration=8)

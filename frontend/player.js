@@ -60,6 +60,8 @@ function app() {
     _repeatTimer: null,
     _trackHandler: null,
     _seekToken: 0,
+    _fileNavBusy: false,
+    _fileNavToken: null,
     playMode: 'single',
     libraryFilter: 'all', // 'all' | 'transcribed' | 'untranscribed'
     cleanupResult: null,
@@ -131,6 +133,7 @@ function app() {
         this._onTrackEnded();
       });
       await this.loadSettings();
+      this.initTranslations();
       await this.loadAIConfig();
     await this.loadExecutionConfig();
       if (this.$watch) this.$watch('tab', value => {
@@ -324,7 +327,7 @@ function app() {
       return true;
     },
 
-    async openFile(filename, splitByPunctuation = false) {
+    async openFile(filename, splitByPunctuation = false, { fromStart = false } = {}) {
       this.prepareNormalFile();
       this.switchTab('player');
       this.currentFile = filename;
@@ -338,6 +341,7 @@ function app() {
       if (this.transcribePoll) { clearInterval(this.transcribePoll); this.transcribePoll = null; }
 
       this.beginNormalFile();
+      if (fromStart) { this._normalRestoreTime = 0; this._normalRestoreDuration = 0; this.currentTime = 0; }
       this._audio.src = `/api/files/audio/${encodeURIComponent(filename)}`;
       this._audio.load();
 
@@ -359,6 +363,7 @@ function app() {
         this.transcribeStatus = '';
       }
       this.highlightNormalPosition();
+      await this.loadTranslations();
     },
 
     pollTranscribe(filename) {
@@ -370,6 +375,7 @@ function app() {
           this.segments = data.segments;
           this.highlightNormalPosition();
           this.transcribeStatus = 'done';
+          await this.loadTranslations();
           await this.loadLibrary();
         } else if (data.status === 'error') {
           clearInterval(this.transcribePoll);
@@ -408,7 +414,7 @@ function app() {
     },
 
     // ── NAS 直接播放（不下载到本地）────────────────────────
-    async openNasFile(nasIdx, remotePath) {
+    async openNasFile(nasIdx, remotePath, { fromStart = false } = {}) {
       this.prepareNormalFile();
       this.switchTab('player');
       const streamUrl = `/api/webdav/stream?nas_idx=${nasIdx}&path=${encodeURIComponent(remotePath)}`;
@@ -425,6 +431,7 @@ function app() {
       if (this.transcribePoll) { clearInterval(this.transcribePoll); this.transcribePoll = null; }
 
       this.beginNormalFile();
+      if (fromStart) { this._normalRestoreTime = 0; this._normalRestoreDuration = 0; this.currentTime = 0; }
       this._audio.src = streamUrl;
       this._audio.load();
 
@@ -451,6 +458,7 @@ function app() {
         this.transcribeStatus = '';
       }
       this.highlightNormalPosition();
+      await this.loadTranslations();
     },
 
     _pollNasTranscribe(nasIdx, remotePath) {
@@ -466,6 +474,7 @@ function app() {
           this.segments = data.segments;
           this.highlightNormalPosition();
           this.transcribeStatus = 'done';
+          await this.loadTranslations();
           await this.loadLibrary();
         } else if (data.status === 'error') {
           clearInterval(this.transcribePoll);
@@ -1009,21 +1018,72 @@ function app() {
       this._playNextTrack(this.playMode === 'list-loop');
     },
 
-    _playNextTrack(loop) {
+    async _playNextTrack(loop) {
       const list = this.libraryItems;
       if (list.length === 0) return;
-      const key = this._currentNasIdx !== null ? this._currentNasPath : this.currentFile;
-      const idx = list.findIndex(f => f.type === 'nas' ? f.path === key : f.name === key);
+      const idx = list.findIndex(f => this._currentNasIdx !== null
+        ? f.type === 'nas' && Number(f.nas_idx) === Number(this._currentNasIdx) && f.path === this._currentNasPath
+        : f.type !== 'nas' && f.name === this.currentFile);
+      if (idx < 0) return;
       let nextIdx = idx + 1;
       if (nextIdx >= list.length) {
         if (!loop) return;
         nextIdx = 0;
       }
       const next = list[nextIdx];
-      if (next.type === 'nas') {
-        this.openNasFile(next.nas_idx, next.path);
-      } else {
-        this.openFile(next.name);
+      let token;
+      try {
+        // Opening manually must remain paused; only natural playlist advance
+        // resumes playback. Capture the generation after open's synchronous setup.
+        const opening = next.type === 'nas' ? this.openNasFile(next.nas_idx, next.path, { fromStart: true }) : this.openFile(next.name, false, { fromStart: true });
+        token = this._seekToken;
+        await opening;
+        if (token !== this._seekToken || this.playing || this.intensiveMode) return;
+        const sameFile = next.type === 'nas'
+          ? this._currentNasIdx !== null && Number(this._currentNasIdx) === Number(next.nas_idx) && this._currentNasPath === next.path
+          : this._currentNasIdx === null && this.currentFile === next.name;
+        if (sameFile) this.togglePlay();
+      } catch (error) {
+        if (token === this._seekToken) this.playbackError = '打开下一文件失败：' + (error?.message || '请检查文件或网络');
+      }
+    },
+
+    get currentFolderFileIndex() {
+      if (!this.currentFile) return -1;
+      const key = this._currentNasIdx === null
+        ? this.fileKey({ type: 'local', name: this.currentFile })
+        : this.fileKey({ type: 'nas', nas_idx: this._currentNasIdx, path: this._currentNasPath });
+      return this.visibleLibraryItems.findIndex(item => this.fileKey(item) === key);
+    },
+
+    canNavigateFile(direction) {
+      const index = this.currentFolderFileIndex;
+      return !this._fileNavBusy && index >= 0 && index + direction >= 0
+        && index + direction < this.visibleLibraryItems.length;
+    },
+
+    async navigateFile(direction) {
+      if (![-1, 1].includes(direction) || !this.canNavigateFile(direction)) return;
+      const next = this.visibleLibraryItems[this.currentFolderFileIndex + direction];
+      const wasPlaying = this.playing;
+      let token;
+      try {
+        const opening = next.type === 'nas'
+          ? this.openNasFile(next.nas_idx, next.path, { fromStart: true })
+          : this.openFile(next.name, false, { fromStart: true });
+        token = this._seekToken;
+        this._fileNavBusy = true;
+        this._fileNavToken = token;
+        await opening;
+        if (token !== this._seekToken || this.playing || this.intensiveMode) return;
+        const sameFile = next.type === 'nas'
+          ? this._currentNasIdx !== null && Number(this._currentNasIdx) === Number(next.nas_idx) && this._currentNasPath === next.path
+          : this._currentNasIdx === null && this.currentFile === next.name;
+        if (wasPlaying && sameFile) this.togglePlay();
+      } catch (error) {
+        if (token === this._seekToken) this.playbackError = '切换文件失败：' + (error?.message || '请检查文件或网络');
+      } finally {
+        if (this._fileNavToken === token) { this._fileNavBusy = false; this._fileNavToken = null; }
       }
     },
 
@@ -1042,6 +1102,9 @@ function app() {
     },
 
     _stopAll() {
+      this._fileNavBusy = false;
+      this._fileNavToken = null;
+      this.clearTranslationSession();
       this.closeAIReview();
       this.closeTextEditor();
       this.textEditorMessage = '';
@@ -1308,5 +1371,6 @@ function app() {
   Object.defineProperties(state, Object.getOwnPropertyDescriptors(normalProgressUI()));
   Object.defineProperties(state, Object.getOwnPropertyDescriptors(textEditorUI()));
   Object.defineProperties(state, Object.getOwnPropertyDescriptors(aiReviewUI()));
+  Object.defineProperties(state, Object.getOwnPropertyDescriptors(translationUI()));
   return Object.defineProperties(state, Object.getOwnPropertyDescriptors(intensiveUI()));
 }

@@ -38,7 +38,7 @@ def now():
 
 
 class JobQueue:
-    def __init__(self, path, runner, workers=lambda: 1):
+    def __init__(self, path, runner, workers=lambda: 1, admission=None, release=None):
         self.path = Path(path)
         self.runner = runner
         self.lock = threading.RLock()
@@ -47,6 +47,8 @@ class JobQueue:
         self.thread = None
         self.workers = workers
         self.threads = []
+        self.admission = admission
+        self.release = release
 
     @contextmanager
     def _connect(self):
@@ -128,10 +130,22 @@ class JobQueue:
             if not self.path.exists():
                 return False
             with self._connect() as connection:
-                row = connection.execute("SELECT * FROM jobs WHERE status IN ('queued','remote_wait') AND next_attempt<=? ORDER BY sequence LIMIT 1", (time.time(),)).fetchone()
-                if not row:
+                rows = connection.execute("SELECT * FROM jobs WHERE status IN ('queued','remote_wait') AND next_attempt<=? ORDER BY sequence", (time.time(),)).fetchall()
+                row = None
+                reserved = False
+                for candidate in rows:
+                    admitted = self.admission(dict(candidate)) if self.admission else False
+                    if admitted is None:
+                        continue  # Busy local compute: do not claim or churn DB.
+                    row, reserved = candidate, admitted
+                    break
+                if row is None:
                     return False
-                connection.execute("UPDATE jobs SET status='processing',stage='准备处理',started=COALESCE(started,?),finished=NULL WHERE id=?", (now(), row['id']))
+                try:
+                    connection.execute("UPDATE jobs SET status='processing',stage='准备处理',started=COALESCE(started,?),finished=NULL WHERE id=?", (now(), row['id']))
+                except Exception:
+                    if reserved and self.release:self.release()
+                    raise
         started = time.monotonic()
         elapsed_before = row['elapsed'] or 0
 
@@ -147,6 +161,7 @@ class JobQueue:
         progress.state = state
         progress.update = update
         progress.job_id = row['id']
+        progress.resource_reserved = reserved
 
         try:
             count = self.runner(json.loads(row['item']), json.loads(row['options']), progress)
@@ -164,6 +179,9 @@ class JobQueue:
         except Exception as exc:
             status, stage, message = 'error', '处理失败', str(exc)[:2000]
             count = 0
+        finally:
+            if reserved and self.release:
+                self.release()
         with self.lock, self._connect() as connection:
             connection.execute('''UPDATE jobs SET status=?,stage=?,message=?,sentence_count=?,finished=?,elapsed=? WHERE id=?''',
                                (status, stage, message, count or 0, now(), elapsed_before+time.monotonic() - started, row['id']))

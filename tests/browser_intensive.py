@@ -23,6 +23,7 @@ from main import app
 def main():
     with tempfile.TemporaryDirectory(prefix='listener-intensive-') as temporary, ExitStack() as stack:
         root = Path(temporary)
+        stack.enter_context(patch('core.execution.NODE_PATH', root / 'node.json'))
         uploads, archive, cache = root / 'uploads', root / 'archive', root / 'cache/nas'
         for directory in (uploads, archive, cache):
             directory.mkdir(parents=True)
@@ -102,6 +103,13 @@ def main():
                     assert page.evaluate('!Alpine.$data(document.body)._clipAudio.paused')
                     page.keyboard.press('Shift+Tab')
                     inputs.first.fill(answers[0])
+                    difficulty = page.get_by_label('挖空比例', exact=True)
+                    difficulty.select_option('all')
+                    assert page.evaluate('Alpine.$data(document.body).playing && !Alpine.$data(document.body)._clipAudio.paused')
+                    difficulty.select_option('medium')
+                    inputs = page.locator('.cloze-input:visible')
+                    assert inputs.first.input_value() == answers[0]
+                    inputs.first.focus()
                     page.keyboard.press('Enter')
                     assert page.evaluate("document.activeElement.getAttribute('data-cloze-idx')") == inputs.nth(1).get_attribute('data-cloze-idx')
                     assert page.evaluate('!Alpine.$data(document.body)._clipAudio.paused')
@@ -133,7 +141,7 @@ def main():
                     dialog.wait_for(state='visible')
                     page.get_by_label('第 1 轮速度', exact=True).fill('1.2')
                     page.get_by_role('button', name='手动下一句', exact=True).click()
-                    page.get_by_label('挖空难度', exact=True).select_option('hard')
+                    assert dialog.get_by_label('挖空比例', exact=True).count() == 0
                     page.get_by_label('精听句间停顿', exact=True).fill('0')
                     page.get_by_role('button', name='＋ 添加一轮', exact=True).click()
                     page.get_by_label('删除第 4 轮', exact=True).click()
@@ -158,12 +166,29 @@ def main():
                     panel.wait_for(state='hidden')
                     page.locator('[data-seg-idx="0"]').wait_for(state='visible')
                     # Reproduce the reported Hi long-sentence layout failure.
-                    text = "Hi, Becca. Hi, Phil. Becca, I've got a question for you. What's the last plastic thing you had in your hands? Well, I just did my make -up, so probably a make -up brush."
+                    text = "Today on 6 Minute English, we're talking about why someone might ghost you, and asking the question, is ignoring someone ever okay?"
                     page.evaluate('''text => {
                         const s=Alpine.$data(document.body); s.currentSegIdx=0;
                         s.segments[0].text=text; s.toggleIntensiveMode();
                         s.listeningRoundIdx=1; s.prepareCloze();
                     }''', text)
+                    page.wait_for_timeout(150)
+                    # A difficulty change must never show both a blank and its
+                    # original answer, including after keyed tokens are reused.
+                    for difficulty in ('easy', 'medium', 'hard', 'all', 'medium', 'all'):
+                        page.get_by_label('挖空比例', exact=True).select_option(difficulty)
+                        page.wait_for_timeout(150)
+                        leaks = page.locator('.cloze-unit').evaluate_all('''units => units.map(unit => ({
+                            blank: unit.classList.contains('cloze-gap-unit'),
+                            word: unit.querySelector('.cloze-visible-word') ? getComputedStyle(unit.querySelector('.cloze-visible-word')).display : 'none',
+                            answer: unit.querySelector('.cloze-answer-text') ? getComputedStyle(unit.querySelector('.cloze-answer-text')).display : 'none',
+                            text: unit.textContent.trim()
+                        })).filter(item => item.blank && (item.word !== 'none' || item.answer !== 'none'))''')
+                        assert not leaks, (difficulty, leaks)
+                        if difficulty == 'all':
+                            assert page.locator('.cloze-input:visible').count() == 22
+                            assert page.locator('.cloze-visible-word:visible, .cloze-answer-text:visible').count() == 0
+                    page.get_by_label('挖空比例', exact=True).select_option('medium')
                     page.wait_for_timeout(150)
                     units = page.locator('.cloze-sentence .cloze-unit')
                     assert units.count() == len(text.split())
@@ -188,6 +213,8 @@ def main():
                     assert page.locator('.cloze-answer-text:visible').count() == expected_blanks
                     assert abs(page.locator('.cloze-sentence').bounding_box()['height'] - height) < 2, 'Showing answers changed paragraph height'
                     page.get_by_role('button', name='收起答案', exact=True).click()
+                    assert page.locator('.cloze-answer-text:visible').count() == 0
+                    assert page.locator('.cloze-visible-word:visible').count() == units.count() - expected_blanks
                     page.get_by_role('button', name='下一空 →', exact=True).click()
                     assert page.evaluate("document.activeElement.getAttribute('data-cloze-idx')") == str(page.evaluate('Alpine.$data(document.body).clozeBlanks[1].idx'))
                     # The reference paragraph should occupy a small number of
@@ -218,23 +245,27 @@ def main():
                         inputs.first.fill('extraordinarilylongattempt')
                         after = [units.nth(i).bounding_box() for i in range(units.count())]
                         assert before == [(b['x'], b['y']) for b in after], 'Typing reflowed the paragraph'
-                    # Select the new difficulty through the real plan editor,
-                    # save, reload, and verify every original word is an input.
-                    page.get_by_role('button', name='播放计划', exact=True).click()
-                    page.get_by_label('挖空难度', exact=True).select_option('all')
-                    page.get_by_role('button', name='保存计划', exact=True).click()
-                    page.wait_for_function('!Alpine.$data(document.body).listeningPlanOpen')
-                    assert json.loads(plan_path.read_text())['difficulty'] == 'all'
-                    # Reload proves the persisted plan is actually used.
+                    # Change difficulty in the exercise itself, preserving attempts
+                    # even for words that temporarily cease to be blanks.
+                    difficulty = page.get_by_label('挖空比例', exact=True)
+                    difficulty.select_option('all')
+                    inputs = page.locator('.cloze-input:visible')
+                    inputs.first.fill('my attempt')
+                    difficulty.select_option('easy')
+                    difficulty.select_option('all')
+                    assert page.locator('.cloze-input:visible').first.input_value() == 'my attempt'
+                    assert json.loads(plan_path.read_text())['difficulty'] == 'medium'
+                    # Reload proves the browser preference is independent of the shared plan.
                     page.reload()
                     page.wait_for_function('window.Alpine && Alpine.$data(document.body).listeningPlan.rounds[0].speed===1.2')
-                    assert page.evaluate('Alpine.$data(document.body).listeningPlan.difficulty') == 'all'
+                    assert page.evaluate('Alpine.$data(document.body).activeClozeDifficulty') == 'all'
                     page.locator('#library-scroll').get_by_role('button', name='▶ 播放', exact=True).click()
                     page.wait_for_function('Alpine.$data(document.body).segments.length===2')
                     page.get_by_role('button', name='🎧 精听', exact=True).click()
                     page.get_by_label('下一轮', exact=True).click()
                     page.wait_for_function('Alpine.$data(document.body).clozeBlanks.length===5')
                     assert page.locator('.cloze-input:visible').count() == 5
+                    assert page.get_by_label('挖空比例', exact=True).input_value() == 'all'
                     assert page.locator('.cloze-visible-word:visible').count() == 0
                     assert page.locator('.cloze-punctuation:visible').all_text_contents().count('.') == 1
                     assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')

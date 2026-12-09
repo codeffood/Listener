@@ -27,13 +27,13 @@ def get_nlp():
 
 
 def get_model(model_name: str) -> WhisperModel:
-    from core.execution import load_config
-    config=load_config();key=(model_name,config['cpu_threads'],config['workers'])
+    from core.execution import load_config, effective_workers
+    config=load_config();workers=effective_workers(config);key=(model_name,config['cpu_threads'],workers)
     with _model_lock:
         if key not in _model_cache:
             _model_cache.clear()
             _model_cache[key]=WhisperModel(model_name,device='cpu',compute_type='float32',
-                cpu_threads=config['cpu_threads'],num_workers=config['workers'])
+                cpu_threads=config['cpu_threads'],num_workers=workers)
         return _model_cache[key]
 
 

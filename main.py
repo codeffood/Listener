@@ -18,6 +18,7 @@ from api.segments import router as segments_router
 from api.ai_review import router as ai_router
 from api.compute import router as compute_router,cleanup_expired
 from api.execution import router as execution_router
+from api.translation import router as translation_router
 
 @asynccontextmanager
 async def lifespan(app):
@@ -86,6 +87,7 @@ app.include_router(segments_router)
 app.include_router(ai_router)
 app.include_router(compute_router)
 app.include_router(execution_router)
+app.include_router(translation_router)
 
 app.mount("/static", StaticFiles(directory="frontend"), name="static")
 
@@ -94,7 +96,7 @@ Path("data/cache").mkdir(parents=True, exist_ok=True)
 Path("data/archive").mkdir(parents=True, exist_ok=True)
 
 # Bust stale mobile CSS/JS after every code update without touching user data.
-_assets = ["style.css", "library-ui.js", "jobs-ui.js", "execution-ui.js", "normal-progress.js", "intensive.js", "text-editor.js", "ai-review.js", "player.js"]
+_assets = ["style.css", "library-ui.js", "jobs-ui.js", "execution-ui.js", "normal-progress.js", "intensive.js", "text-editor.js", "ai-review.js", "translation-ui.js", "player.js"]
 _asset_version = hashlib.sha256(b"".join((Path("frontend") / name).read_bytes() for name in _assets)).hexdigest()[:12]
 
 

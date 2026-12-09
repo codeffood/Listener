@@ -74,6 +74,7 @@ function textEditorUI() {
           || target.segment !== this.segments[target.request.segment_id]) return;
         if (!result.segment || typeof result.segment.text !== 'string') throw new Error('保存响应无效，请重新打开文件核对。');
         this.segments[target.request.segment_id] = result.segment;
+        this.loadTranslations();
         // No cloze UI/rules change. Forget pre-generated answers for this sentence
         // so the next practice reads the newly saved shared text.
         if (this.currentSegIdx === target.request.segment_id) {

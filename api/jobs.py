@@ -30,12 +30,13 @@ def run_transcription(item, options, progress):
     if item['type'] == 'compute':
         from api.compute import run_compute
         from core.execution import compute_pool
-        if not compute_pool.try_acquire():
+        reserved=getattr(progress,'resource_reserved',False)
+        if not reserved and not compute_pool.try_acquire():
             raise ComputeBusy()
         try:
             return run_compute(item, options, progress)
         finally:
-            compute_pool.release()
+            if not reserved:compute_pool.release()
     from api import files, webdav
     from api.library import _load
     # Archive/remove actions after submission must not produce orphaned caches.
@@ -70,10 +71,12 @@ def run_transcription(item, options, progress):
                 write_json(files._cache_path(path), remote)
                 finish_remote(progress)
                 return len(remote)
-        if not files._transcribe_lock.try_acquire():raise ComputeBusy()
+        reserved=getattr(progress,'resource_reserved',False)
+        if not reserved and not files._transcribe_lock.try_acquire():raise ComputeBusy()
         try:
             return files._do_transcribe(path, settings_override=options, progress=progress, raise_errors=True, lock_held=True)
-        finally:files._transcribe_lock.release()
+        finally:
+            if not reserved:files._transcribe_lock.release()
     nas = webdav._get_nas(item['nas_idx'])
     # Refuse a different backend if NAS indices were reordered after submission.
     import hashlib
@@ -104,16 +107,28 @@ def run_transcription(item, options, progress):
             write_json(webdav._nas_cache_path(item['nas_idx'], item['path']), remote)
             finish_remote(progress)
             return len(remote)
-    if not files._transcribe_lock.try_acquire():raise ComputeBusy()
+    reserved=getattr(progress,'resource_reserved',False)
+    if not reserved and not files._transcribe_lock.try_acquire():raise ComputeBusy()
     try:
         return webdav._do_nas_transcribe(nas, item['path'], webdav._nas_cache_path(item['nas_idx'], item['path']),
             (item['nas_idx'], item['path']), settings_override=options, progress=progress, raise_errors=True,lock_held=True)
-    finally:files._transcribe_lock.release()
+    finally:
+        if not reserved:files._transcribe_lock.release()
 
 
 from core.execution import load_config as execution_config
+from core.execution import compute_pool, effective_workers
+
+
+def admit_job(row):
+    item=json.loads(row['item']);options=json.loads(row['options']);state=json.loads(row['state'] or '{}')
+    local=item['type']=='compute' or options.get('execution',{}).get('mode','local')=='local' or state.get('actual')=='local'
+    if not local:return False  # Remote dispatch/polling needs no CPU reservation.
+    return True if compute_pool.try_acquire() else None
+
+
 queue = JobQueue(Path('data/transcription-jobs.sqlite3'), run_transcription,
-                 workers=lambda: max(execution_config()['workers'], 4))
+                 workers=lambda: max(effective_workers(), 4), admission=admit_job, release=compute_pool.release)
 
 
 def ensure_idle(item):

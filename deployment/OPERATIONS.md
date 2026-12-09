@@ -11,16 +11,16 @@
 |Whisper模型缓存|`/data/app-cache/listener/huggingface` → `/root/.cache/huggingface`|
 |Compose|`/data/dev/Listener/docker-compose.yml`|
 |镜像选择|`/data/dev/Listener/.env` 的 `LISTENER_IMAGE`|
-|本次发布镜像|`listener:20261207-4`|
-|上一回退镜像|`listener:20261207-3`|
+|当前镜像|`listener:20261209-1`|
+|上一回退镜像|`listener:20261208-1`|
 |容器/Compose项目|`listener`|
 |访问|`http://192.168.100.109:19080`|
 
 本地维护目录 `C:\VSProjects\English\Listener\20261207\Listener_Prod`。
-GitHub `main`/`R720`保持代码一致，`mobile`历史分支不修改。本次同步44和109，不引入SaT/第4版。
+GitHub `main`/`R720`保持代码一致，`mobile`历史分支不修改。109和44目前运行版本不同，不引入SaT/第4版。
 44使用 `/srv/listener/program`、`/srv/listener/data`、`/srv/listener/cache/huggingface`；
 Compose `/srv/listener/compose.yaml`、镜像环境 `/srv/listener/.env`，容器 `listener-r720`。
-44本次镜像 `listener:20261207-2`，回退 `listener:20261207-1`，使用update-r720.py，不能运行109脚本。
+44上次确认镜像 `listener:20261207-2`，回退 `listener:20261207-1`；当前无法连接。升级需使用update-r720.py，不能运行109脚本。
 
 ## 同步的准确含义
 
@@ -64,6 +64,12 @@ Compose `/srv/listener/compose.yaml`、镜像环境 `/srv/listener/.env`，容�
 
 ## 2026-12-07整理基线
 
-当前远端转录及批量操作由Listener_Remote验证后进入Listener_Prod。执行位置只在设置页保存，
+远端转录及批量操作已进入Listener_Prod。执行位置只在设置页保存，
 默认本机，任务提交时取快照；重试更新执行位置但保持原模型/分句参数，旧排队任务不改派。
 普通分句仍第3版；已知“完整意群保护”旧版本提示对AI结果误判尚未修复。
+
+## 2026-12-09 播放器版本
+
+109镜像 `listener:20261209-1` 增加文件导航、固定句子框并修复挖空答案泄露。
+备份位于 `/data/backups/listener-before-20261209-1`，回退镜像为 `listener:20261208-1`。
+44尚未升级并行/中文翻译版本，远端转录协议指纹不兼容；升级44前使用本机执行。
